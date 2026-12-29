@@ -25,6 +25,7 @@ from furs_fiscal import (
     BusinessPremise,
     FURSBatchError,
     FURSClient,
+    FURSConnectionError,
     FURSResponseChainNotVerifiedWarning,
     FURSSchemaError,
     Invoice,
@@ -74,6 +75,7 @@ def _make_invoice(invoice_number: str = "11", invoice_amount: str = "19.15") -> 
         ),
         invoice_amount=Decimal(invoice_amount),
         payment_amount=Decimal(invoice_amount),
+        operator_tax_number=12345678,
         taxes_per_seller=[
             TaxesPerSeller(
                 vat=[
@@ -120,6 +122,58 @@ def test_submit_invoice_returns_eor(p12_data_and_key):
         assert "/v1/cash_registers/invoices" in captured["url"]
     finally:
         client.close()
+
+
+def _submit_against(p12_data: bytes, reply: dict, submit):
+    token, _ = _signed_response_token(reply)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"token": token})
+
+    with _client_with_handler(p12_data, handler) as client:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FURSResponseChainNotVerifiedWarning)
+            return submit(client)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [{"InvoiceResponse": {"Header": {"MessageID": "x"}}}, {"WrongResponse": {}}],
+)
+def test_submit_invoice_without_eor_is_a_connection_error(p12_data_and_key, reply):
+    p12_data, _ = p12_data_and_key
+    with pytest.raises(FURSConnectionError, match="UniqueInvoiceID") as exc:
+        _submit_against(p12_data, reply, lambda c: c.submit_invoice(_make_invoice()))
+    assert exc.value.code == "INVALID_RESPONSE"
+
+
+def test_submit_invoice_batch_without_reply_is_a_connection_error(p12_data_and_key):
+    p12_data, _ = p12_data_and_key
+    with pytest.raises(FURSConnectionError, match="InvoiceListReply") as exc:
+        _submit_against(
+            p12_data,
+            {"InvoiceListResponse": {"Header": {"MessageID": "x"}}},
+            lambda c: c.submit_invoice_batch([_make_invoice("1"), _make_invoice("2")]),
+        )
+    assert exc.value.code == "INVALID_RESPONSE"
+
+
+def test_batch_record_without_eor_is_a_failure_and_keeps_successes(p12_data_and_key):
+    """A record with no EOR must not be reported as submitted, and must not
+    hide the EORs of the other records."""
+    p12_data, _ = p12_data_and_key
+    records = [
+        {"RecordNumber": 1, "ProtectedID": "a" * 32, "UniqueInvoiceID": "EOR-1"},
+        {"RecordNumber": 2, "ProtectedID": "b" * 32},
+    ]
+    with pytest.raises(FURSBatchError) as exc:
+        _submit_against(
+            p12_data,
+            {"InvoiceListResponse": {"InvoiceListReply": {"RecordReply": records}}},
+            lambda c: c.submit_invoice_batch([_make_invoice("1"), _make_invoice("2")]),
+        )
+    assert set(exc.value.record_errors) == {2}
+    assert exc.value.successes[1]["UniqueInvoiceID"] == "EOR-1"
 
 
 def test_submit_invoice_propagates_furs_schema_error(p12_data_and_key):
@@ -512,8 +566,6 @@ def test_submit_business_premise_batch_raises_on_unexpected_shape(p12_data_and_k
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"token": response_token})
-
-    from furs_fiscal import FURSConnectionError
 
     with _client_with_handler(p12_data, handler) as client:
         with warnings.catch_warnings():

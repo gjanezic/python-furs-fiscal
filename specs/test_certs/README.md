@@ -42,12 +42,11 @@ modern PBE, this note can go.
 ## Re-fetching
 
 These files don't change often, but FURS rotates server and signing
-certs occasionally (e.g. the production server cert is rotated yearly,
-hence `_2025` suffix). The test endpoint cert (`blagajne-test.fu.gov.si.cer`)
-and the response-signing cert (`DavPotRacTEST.cer`) follow the same
-rough cadence. When that happens:
+certs occasionally: the test endpoint cert (`blagajne-test.fu.gov.si.cer`)
+about yearly, the response-signing cert (`DavPotRacTEST.cer`) every five
+years. When that happens:
 
-1. Re-fetch the new files (commands below).
+1. Re-fetch the new files (`make refresh-test-certs`, or the commands below).
 2. The CN of the response-signing cert may change (e.g. `DavPotRacTEST`
    could become `DavPotRacTEST_2026`); update the
    `tests/test_real_cert.py::test_furs_published_cert_loads_and_has_expected_cn`

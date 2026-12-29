@@ -43,6 +43,7 @@ Typical usage::
         ),
         invoice_amount=Decimal("19.15"),
         payment_amount=Decimal("19.15"),
+        operator_tax_number=12345678,
         taxes_per_seller=[
             TaxesPerSeller(vat=[
                 VATAmount(tax_rate=Decimal("22"), taxable_amount=Decimal("15.70"), tax_amount=Decimal("3.45")),
@@ -55,6 +56,7 @@ Typical usage::
 
 from __future__ import annotations
 
+import os
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -67,7 +69,8 @@ from .exceptions import (
     FURSBatchError,
     FURSConnectionError,
     FURSResponseError,
-    from_furs_error,
+    FURSServerError,
+    from_error_block,
 )
 from .models import (
     BusinessPremise,
@@ -105,7 +108,7 @@ class FURSClient:
         p12_password: str,
         production: bool,
         request_timeout: float = 10.0,
-        verify_tls: bool | str = True,
+        verify_tls: bool | str | os.PathLike[str] = True,
         verify_furs_response: VerifyMode = "x5c-untrusted",
         furs_response_public_key: bytes | str | None = None,
         proxy: str | None = None,
@@ -202,12 +205,22 @@ class FURSClient:
 
     # -- Single-record submissions -------------------------------------------
 
+    @staticmethod
+    def _extract_eor(decoded: dict[str, Any]) -> str:
+        try:
+            return decoded["InvoiceResponse"]["UniqueInvoiceID"]
+        except (KeyError, TypeError) as exc:
+            raise FURSConnectionError(
+                "FURS invoice reply carries neither an Error nor a UniqueInvoiceID",
+                code="INVALID_RESPONSE",
+            ) from exc
+
     def submit_invoice(self, invoice: Invoice) -> str:
         """POST a single invoice and return the FURS-issued EOR (UniqueInvoiceID)."""
         decoded = self._connector.post(
             path=PATH_INVOICE, payload=wrap_invoice(invoice)
         )
-        return decoded["InvoiceResponse"]["UniqueInvoiceID"]
+        return self._extract_eor(decoded)
 
     def submit_invoice_subsequent(self, invoice: Invoice) -> str:
         """POST an invoice that was issued offline (R_3.13 ``SubsequentSubmit=true``).
@@ -234,7 +247,7 @@ class FURSClient:
         decoded = self._connector.post(
             path=PATH_INVOICE, payload=wrap_sales_book_invoice(invoice)
         )
-        return decoded["InvoiceResponse"]["UniqueInvoiceID"]
+        return self._extract_eor(decoded)
 
     def submit_business_premise(self, premise: BusinessPremise) -> dict[str, Any]:
         """POST business-premise registration. Returns the (header-only) reply."""
@@ -268,16 +281,24 @@ class FURSClient:
         (``{ProtectedID, UniqueInvoiceID}``).
 
         Raises :class:`FURSBatchError` when one or more records have an
-        ``Error`` block. The batch-wide ``Error`` envelope (spec sec. 6.2)
-        is converted to the appropriate :class:`FURSResponseError` subclass
-        by the transport layer.
+        ``Error`` block or lack a ``UniqueInvoiceID``. The batch-wide
+        ``Error`` envelope is converted to the appropriate
+        :class:`FURSResponseError` subclass by the transport layer. Raises
+        :class:`FURSConnectionError` if the reply has an unexpected shape.
         """
         decoded = self._connector.post(
             path=PATH_INVOICE_BATCH, payload=wrap_invoice_batch(invoices)
         )
-        return self._collect_record_replies(
-            decoded["InvoiceListResponse"]["InvoiceListReply"]["RecordReply"]
-        )
+        try:
+            return self._collect_record_replies(
+                decoded["InvoiceListResponse"]["InvoiceListReply"]["RecordReply"]
+            )
+        except (KeyError, TypeError) as exc:
+            raise FURSConnectionError(
+                "FURS invoice batch reply is missing the expected "
+                "InvoiceListReply / RecordReply structure",
+                code="INVALID_RESPONSE",
+            ) from exc
 
     def submit_business_premise_batch(
         self, premises: list[BusinessPremise]
@@ -314,7 +335,7 @@ class FURSClient:
         """Split per-record replies into successes / failures.
 
         Returns the success dict on the all-OK path. If any record carries an
-        ``Error`` block, raises :class:`FURSBatchError` instead — the partial
+        ``Error`` block or no EOR, raises :class:`FURSBatchError` instead — the partial
         successes are accessible via ``exc.successes`` so callers can persist
         completed EORs without resubmitting them.
         """
@@ -324,13 +345,16 @@ class FURSClient:
             number = reply["RecordNumber"]
             err = reply.get("Error")
             if err:
-                failures[number] = from_furs_error(
-                    err["ErrorCode"], err["ErrorMessage"]
+                failures[number] = from_error_block(err)
+            elif not reply.get("UniqueInvoiceID"):
+                failures[number] = FURSServerError(
+                    "UNKNOWN",
+                    "record reply carries neither an Error nor a UniqueInvoiceID",
                 )
             else:
                 successes[number] = {
                     "ProtectedID": reply.get("ProtectedID"),
-                    "UniqueInvoiceID": reply.get("UniqueInvoiceID"),
+                    "UniqueInvoiceID": reply["UniqueInvoiceID"],
                 }
         if failures:
             raise FURSBatchError(record_errors=failures, successes=successes)

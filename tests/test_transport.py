@@ -7,10 +7,12 @@ internet — these tests run offline and run fast.
 from __future__ import annotations
 
 import base64
+import json
 import os
 import ssl
 import warnings
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import httpx
 import jwt
@@ -20,6 +22,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
+import furs_fiscal
 from furs_fiscal import (
     FURS_PRODUCTION_ENDPOINT,
     FURS_TEST_ENDPOINT,
@@ -36,11 +39,14 @@ from furs_fiscal import (
 )
 from furs_fiscal.exceptions import from_furs_error
 from furs_fiscal.transport import (
-    FURS_TLS_CIPHERS,
     Connector,
     _load_ssl_context_with_client_cert,
 )
 from tests.conftest import P12_PASSWORD
+
+PACKAGED_TLS_BUNDLE = (
+    Path(furs_fiscal.__file__).parent / "certs" / "sigov-ca-bundle.pem"
+)
 
 
 def _build_response_signing_cert(key: rsa.RSAPrivateKey) -> x509.Certificate:
@@ -99,21 +105,14 @@ def test_in_memory_cert_loader_does_not_leave_temp_files(p12_data_and_key, tmp_p
 
 
 def test_ssl_context_pins_tls12_minimum_and_aead_ciphers(p12_data_and_key):
-    """Spec sec. 2 requires TLS 1.2+; sec. 6.2 restricts TLS 1.2 cipher suites
-    to the AEAD ECDHE/DHE-RSA subset present in both the test (6.2.1) and
-    production (6.2.2) lists. Both must be applied regardless of whether
-    verify_tls is True, False, or a CA bundle path.
+    """Spec sec. 2 requires TLS 1.2+; sec. 6.2 (v3.3) lists the accepted
+    cipher suites, of which we offer only the AES-GCM ECDHE/DHE-RSA ones.
+    Both must be applied regardless of whether verify_tls is True, False, or
+    a CA bundle path.
     """
     p12_data, _ = p12_data_and_key
 
-    # Cover the str-path branch in _load_ssl_context_with_client_cert.
-    # ssl.create_default_context(cafile=...) requires a real PEM file; the
-    # system trust store is the simplest one we can rely on cross-platform.
-    system_cafile = ssl.get_default_verify_paths().cafile
-    if not system_cafile or not os.path.exists(system_cafile):
-        pytest.skip("system CA bundle not available for cafile-branch coverage")
-
-    for verify_tls in (True, False, system_cafile):
+    for verify_tls in (True, False, str(PACKAGED_TLS_BUNDLE)):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FURSTLSVerificationDisabledWarning)
             ctx, _, _ = _load_ssl_context_with_client_cert(
@@ -141,8 +140,8 @@ def test_ssl_context_pins_tls12_minimum_and_aead_ciphers(p12_data_and_key):
             assert "-DSS-" not in name and "-ECDSA-" not in name, (
                 f"non-RSA-keyed TLS 1.2 cipher leaked through: {name}"
             )
-        # And as a positive check: the spec intersection is exactly the four
-        # RSA AEAD suites. If OpenSSL silently drops one (eg. a build with
+        # And as a positive check: exactly these four suites, all of them on
+        # the v3.3 list. If OpenSSL silently drops one (eg. a build with
         # 128-bit AES disabled), the handshake against FURS will fail in
         # production; surface it here instead.
         assert set(tls12_names) == {
@@ -153,57 +152,36 @@ def test_ssl_context_pins_tls12_minimum_and_aead_ciphers(p12_data_and_key):
         }, f"unexpected TLS 1.2 cipher set: {sorted(tls12_names)}"
 
 
-# ---------------------------------------------------------------------------
-# Cipher list rotation surveillance — same yellow-then-red pattern used for
-# the FURS-published cert expiry checks in tests/test_real_cert.py. Spec
-# sec. 6.2.2 v3.2 is documented as "active until 12.5.2026". When the
-# production list rotates, FURS_TLS_CIPHERS must be re-verified against the
-# successor list (6.2.2 v3.3+) before the rotation date or handshakes will
-# silently break.
-#
-# When this turns yellow:
-#   1. Pull the latest TehnicnaDokumentacijaVer*.pdf and read sec. 6.2.2.
-#   2. Confirm the intersection with sec. 6.2.1 still includes all four
-#      AEAD ECDHE/DHE-RSA suites currently selected by FURS_TLS_CIPHERS.
-#   3. If the new list drops one, update FURS_TLS_CIPHERS and the comment
-#      above it. If the new list is broader, just bump the constant below.
-# ---------------------------------------------------------------------------
-
-CIPHER_LIST_ROTATION_WARNING_DAYS = 30
-FURS_PROD_CIPHER_LIST_ACTIVE_UNTIL = datetime(2026, 5, 12, tzinfo=timezone.utc)
-
-
-def test_furs_tls_cipher_list_rotation_surveillance():
-    """Surveillance: emit a UserWarning if the FURS production cipher list
-    (spec sec. 6.2.2) rotates within ``CIPHER_LIST_ROTATION_WARNING_DAYS``
-    days; fail outright once the rotation date has passed so the next CI
-    run reminds the maintainer to re-verify FURS_TLS_CIPHERS against the
-    successor spec list. The constant being surveilled is imported and
-    referenced here so a rename will trip this test, not silently bypass
-    it.
-    """
-    assert FURS_TLS_CIPHERS  # constant must exist; renames must update us
-    days_left = (
-        FURS_PROD_CIPHER_LIST_ACTIVE_UNTIL - datetime.now(tz=timezone.utc)
-    ).days
-    assert days_left > 0, (
-        "FURS production cipher list (spec sec. 6.2.2) rotated "
-        f"{-days_left} day(s) ago "
-        f"(active_until={FURS_PROD_CIPHER_LIST_ACTIVE_UNTIL.date().isoformat()}). "
-        "Re-verify FURS_TLS_CIPHERS against the successor list in the "
-        "current TehnicnaDokumentacijaVer*.pdf and bump "
-        "FURS_PROD_CIPHER_LIST_ACTIVE_UNTIL."
+def _trusted_cns(p12_data: bytes, verify_tls) -> set[str]:
+    ctx, _, _ = _load_ssl_context_with_client_cert(
+        p12_data=p12_data, p12_password=P12_PASSWORD, verify_tls=verify_tls
     )
-    if days_left < CIPHER_LIST_ROTATION_WARNING_DAYS:
-        warnings.warn(
-            "FURS production cipher list (spec sec. 6.2.2) rotates in "
-            f"{days_left} day(s) "
-            f"(active_until={FURS_PROD_CIPHER_LIST_ACTIVE_UNTIL.date().isoformat()}) "
-            "— re-verify FURS_TLS_CIPHERS against the successor list before "
-            "the rotation date.",
-            UserWarning,
-            stacklevel=2,
-        )
+    return {
+        value
+        for ca in ctx.get_ca_certs()
+        for rdn in ca["subject"]
+        for name, value in rdn
+        if name == "commonName"
+    }
+
+
+def test_default_tls_trusts_only_the_sigov_chain(p12_data_and_key):
+    """FURS certs chain to SI-TRUST Root, which public CA stores do not
+    carry, so verify_tls=True must use the bundled chain and nothing else."""
+    p12_data, _ = p12_data_and_key
+    assert _trusted_cns(p12_data, True) == {"SIGOV-CA", "SI-TRUST Root"}
+
+
+@pytest.mark.parametrize("path_type", [str, Path])
+def test_verify_tls_path_replaces_the_default_trust(
+    p12_data_and_key, tmp_path, path_type
+):
+    """A bundle given as pathlib.Path must be honoured just like a str."""
+    p12_data, _ = p12_data_and_key
+    _, root = x509.load_pem_x509_certificates(PACKAGED_TLS_BUNDLE.read_bytes())
+    bundle = tmp_path / "root-only.pem"
+    bundle.write_bytes(root.public_bytes(serialization.Encoding.PEM))
+    assert _trusted_cns(p12_data, path_type(bundle)) == {"SI-TRUST Root"}
 
 
 def test_disabled_tls_warns(p12_data_and_key):
@@ -687,6 +665,89 @@ def _s001_response_token() -> str:
     )
 
 
+_RETRY_PAYLOAD = {
+    "InvoiceRequest": {
+        "Header": {
+            "MessageID": "4e64a93a-40fa-4c02-afb1-488534b85e4c",
+            "DateTime": "2015-08-07T13:05:24",
+        },
+        "Invoice": {"TaxNumber": 10039856},
+    }
+}
+
+
+def test_each_retry_is_a_new_message(p12_data_and_key):
+    """Spec R_1.0 / P_1.0: a message resent because of an error needs its own
+    MessageID. The record itself must stay the same."""
+    p12_data, _ = p12_data_and_key
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        token = json.loads(request.content)["token"]
+        sent.append(
+            jwt.decode(token, options={"verify_signature": False})["InvoiceRequest"]
+        )
+        return httpx.Response(503, text="busy")
+
+    conn = _connector_with_retry(p12_data, handler, retries=2)
+    try:
+        with pytest.raises(FURSConnectionError, match="503"):
+            conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
+    finally:
+        conn.close()
+
+    original = _RETRY_PAYLOAD["InvoiceRequest"]
+    assert sent[0] == original
+    assert len({message["Header"]["MessageID"] for message in sent}) == 3
+    # The 2015 DateTime of the first attempt must not be resent.
+    assert all(m["Header"]["DateTime"] != "2015-08-07T13:05:24" for m in sent[1:])
+    assert all(m["Invoice"] == original["Invoice"] for m in sent)
+
+
+def test_error_without_message_keeps_its_class(p12_data_and_key):
+    """The schema requires neither ErrorCode nor ErrorMessage."""
+    p12_data, _ = p12_data_and_key
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    token = _make_response_token(
+        {"InvoiceResponse": {"Error": {"ErrorCode": "S100"}}},
+        key,
+        _build_response_signing_cert(key),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"token": token})
+
+    conn = _connector_with_mock_transport(p12_data, handler)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FURSResponseChainNotVerifiedWarning)
+            with pytest.raises(FURSSystemError):
+                conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
+    finally:
+        conn.close()
+
+
+def test_malformed_token_without_verification_is_a_connection_error(p12_data_and_key):
+    p12_data, _ = p12_data_and_key
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"token": "garbage"})
+
+    conn = Connector(
+        p12_data=p12_data,
+        p12_password=P12_PASSWORD,
+        production=False,
+        verify_furs_response=False,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        with pytest.raises(FURSConnectionError) as exc:
+            conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
+    finally:
+        conn.close()
+    assert exc.value.code == "INVALID_RESPONSE"
+
+
 def test_retry_recovers_after_s100(p12_data_and_key):
     """S100 is the canonical retryable FURS error (sec. 4)."""
     p12_data, _ = p12_data_and_key
@@ -704,7 +765,7 @@ def test_retry_recovers_after_s100(p12_data_and_key):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FURSResponseChainNotVerifiedWarning)
             decoded = conn.post(
-                path="v1/cash_registers/invoices", payload={"x": 1}
+                path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD
             )
     finally:
         conn.close()
@@ -727,7 +788,7 @@ def test_retry_does_not_retry_s001(p12_data_and_key):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FURSResponseChainNotVerifiedWarning)
             with pytest.raises(FURSSchemaError):
-                conn.post(path="v1/cash_registers/invoices", payload={"x": 1})
+                conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
     finally:
         conn.close()
     assert calls["n"] == 1
@@ -749,7 +810,7 @@ def test_retry_recovers_after_5xx(p12_data_and_key):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FURSResponseChainNotVerifiedWarning)
             decoded = conn.post(
-                path="v1/cash_registers/invoices", payload={"x": 1}
+                path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD
             )
     finally:
         conn.close()
@@ -770,7 +831,7 @@ def test_retry_does_not_retry_4xx(p12_data_and_key):
     conn = _connector_with_retry(p12_data, handler, retries=5)
     try:
         with pytest.raises(FURSConnectionError, match="400"):
-            conn.post(path="v1/cash_registers/invoices", payload={"x": 1})
+            conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
     finally:
         conn.close()
     assert calls["n"] == 1
@@ -792,7 +853,7 @@ def test_retry_recovers_after_request_error(p12_data_and_key):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FURSResponseChainNotVerifiedWarning)
             decoded = conn.post(
-                path="v1/cash_registers/invoices", payload={"x": 1}
+                path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD
             )
     finally:
         conn.close()
@@ -816,7 +877,7 @@ def test_retry_429_and_408_are_retryable(p12_data_and_key):
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", FURSResponseChainNotVerifiedWarning)
-                conn.post(path="v1/cash_registers/invoices", payload={"x": 1})
+                conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
         finally:
             conn.close()
         assert calls["n"] == 2, f"status {transient_status} should retry"
@@ -837,7 +898,7 @@ def test_retry_exhaustion_raises_last_error(p12_data_and_key):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FURSResponseChainNotVerifiedWarning)
             with pytest.raises(FURSSystemError):
-                conn.post(path="v1/cash_registers/invoices", payload={"x": 1})
+                conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
     finally:
         conn.close()
     # 1 initial attempt + 2 retries = 3 total

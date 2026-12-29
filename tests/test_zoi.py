@@ -69,6 +69,25 @@ def test_zoi_changes_when_tz_offset_changes(rsa_key):
     assert a == b
 
 
+@pytest.mark.parametrize(
+    "field", ["invoice_number", "business_premise_id", "electronic_device_id"]
+)
+def test_zoi_rejects_trailing_newline(rsa_key, field):
+    """The newline would be signed into a ZOI the Invoice model can't match."""
+    args = dict(
+        private_key=rsa_key,
+        tax_number=10039856,
+        issued_date=datetime(2026, 4, 25, 8, 0, 0, tzinfo=timezone.utc),
+        invoice_number="11",
+        business_premise_id="BP1",
+        electronic_device_id="B1",
+        invoice_amount=Decimal("19.15"),
+    )
+    args[field] += "\n"
+    with pytest.raises(ValueError, match=field):
+        calculate_zoi(**args)
+
+
 def test_zoi_rejects_naive_datetime(rsa_key):
     naive = datetime(2026, 4, 25, 8, 0, 0)
     with pytest.raises(ValueError, match="timezone-aware"):

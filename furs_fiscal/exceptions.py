@@ -148,6 +148,18 @@ def from_furs_error(code: str, message: str) -> FURSResponseError:
     return cls(code, message)
 
 
+def from_error_block(error: dict[str, str]) -> FURSResponseError:
+    """Build the exception for a FURS ``Error`` element.
+
+    The schema's ``ErrorType`` marks neither ``ErrorCode`` nor
+    ``ErrorMessage`` as required, so either may be missing.
+    """
+    return from_furs_error(
+        error.get("ErrorCode") or "UNKNOWN",
+        error.get("ErrorMessage") or "FURS sent no ErrorMessage",
+    )
+
+
 class FURSBatchError(FURSError):
     """One or more records in a batch submission failed.
 

@@ -1,8 +1,8 @@
-"""Pydantic models for the FURS v3.2 wire format.
+"""Pydantic models for the FURS v3.3 wire format.
 
 Validation rules come directly from ``specs/schemas/FiscalVerificationSchema.json``
 and ``specs/schemas/FiscalVerificationSchemaBatch.json``, plus the Slovene/EN
-text in ``specs/TehnicnaDokumentacijaVer3.2.txt``. Field aliases match the
+text in ``specs/TehnicnaDokumentacijaVer3.3.txt``. Field aliases match the
 official JSON keys; the Pythonic snake_case attribute names are exposed to
 callers and never sent over the wire.
 
@@ -20,6 +20,7 @@ Design choices:
 from __future__ import annotations
 
 import uuid
+import warnings
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
@@ -70,13 +71,15 @@ def _coerce_to_decimal(value: Any) -> Decimal:
 def _check_amount(value: Decimal) -> Decimal:
     if not value.is_finite():
         raise ValueError("amount must be finite")
+    # Range first: quantize() raises InvalidOperation (not a ValueError) when
+    # the result exceeds the decimal context precision.
+    if value <= -_AMOUNT_LIMIT or value >= _AMOUNT_LIMIT:
+        raise ValueError(
+            f"amount {value} outside FURS schema range (exclusive ±{_AMOUNT_LIMIT})"
+        )
     quantized = value.quantize(_AMOUNT_QUANT)
     if quantized != value:
         raise ValueError(f"amount supports at most 2 decimal places (got {value})")
-    if quantized <= -_AMOUNT_LIMIT or quantized >= _AMOUNT_LIMIT:
-        raise ValueError(
-            f"amount {quantized} outside FURS schema range (exclusive ±{_AMOUNT_LIMIT})"
-        )
     # IEEE-754 round-trip safety: at the upper end (~1e14), float64 silently
     # drops the cents. The truncated payload would then disagree with the ZOI
     # input string, breaking server-side verification.
@@ -103,13 +106,13 @@ Amount = Annotated[
 def _check_tax_rate(value: Decimal) -> Decimal:
     if not value.is_finite():
         raise ValueError("tax rate must be finite")
+    if value < -_TAX_RATE_LIMIT or value > _TAX_RATE_LIMIT:
+        raise ValueError(
+            f"tax rate {value} outside FURS schema range (inclusive ±{_TAX_RATE_LIMIT})"
+        )
     quantized = value.quantize(_AMOUNT_QUANT)
     if quantized != value:
         raise ValueError(f"tax rate supports at most 2 decimal places (got {value})")
-    if quantized < -_TAX_RATE_LIMIT or quantized > _TAX_RATE_LIMIT:
-        raise ValueError(
-            f"tax rate {quantized} outside FURS schema range (inclusive ±{_TAX_RATE_LIMIT})"
-        )
     return quantized
 
 
@@ -124,11 +127,11 @@ TaxRate = Annotated[
 def _check_geo(value: Decimal, *, max_abs: Decimal) -> Decimal:
     if not value.is_finite():
         raise ValueError("geolocation must be finite")
+    if value < -max_abs or value > max_abs:
+        raise ValueError(f"geolocation outside ±{max_abs}")
     quantized = value.quantize(Decimal("0.000001"))
     if quantized != value:
         raise ValueError("geolocation supports at most 6 decimal places")
-    if quantized < -max_abs or quantized > max_abs:
-        raise ValueError(f"geolocation outside ±{max_abs}")
     return quantized
 
 
@@ -215,6 +218,12 @@ Identifier = Annotated[
 InvoiceNumberStr = Annotated[
     str,
     StringConstraints(min_length=1, max_length=20, pattern=r"^[1-9][0-9]{0,19}$"),
+]
+# R_4.3 / R_3.16 / R_4.12: unlike R_3.4.3, the spec does not forbid leading
+# zeros for invoices from a pre-numbered invoice book.
+SalesBookInvoiceNumberStr = Annotated[
+    str,
+    StringConstraints(min_length=1, max_length=20, pattern=r"^[0-9]{1,20}$"),
 ]
 SetNumber = Annotated[str, StringConstraints(min_length=2, max_length=2)]
 SerialNumber = Annotated[str, StringConstraints(min_length=12, max_length=12)]
@@ -324,7 +333,7 @@ class InvoiceIdentifier(FURSModel):
 
 
 class SalesBookIdentifier(FURSModel):
-    invoice_number: InvoiceNumberStr = Field(alias="InvoiceNumber")
+    invoice_number: SalesBookInvoiceNumberStr = Field(alias="InvoiceNumber")
     set_number: SetNumber = Field(alias="SetNumber")
     serial_number: SerialNumber = Field(alias="SerialNumber")
 
@@ -424,6 +433,10 @@ class ReferenceSalesBook(FURSModel):
 NumberingStructure = Literal["B", "C"]
 
 
+class FURSOperatorMissingWarning(UserWarning):
+    """Emitted when an :class:`Invoice` identifies no operator (R_3.10 / R_3.11)."""
+
+
 class Invoice(FURSModel):
     """Invoice issued via an electronic device — R_3.x."""
 
@@ -460,6 +473,17 @@ class Invoice(FURSModel):
         if self.operator_tax_number is not None and self.foreign_operator:
             raise ValueError(
                 "operator_tax_number and foreign_operator=True are mutually exclusive"
+            )
+        # The spec text requires one of the two; the JSON schema requires
+        # neither, so this is a warning and not a validation error.
+        if self.operator_tax_number is None and not self.foreign_operator:
+            warnings.warn(
+                "Invoice identifies no operator. FURS spec R_3.10 / R_3.11 require "
+                "operator_tax_number (the taxpayer's own number for unattended "
+                "devices), or foreign_operator=True if the operator has no "
+                "Slovene tax number.",
+                FURSOperatorMissingWarning,
+                stacklevel=3,
             )
         return self
 

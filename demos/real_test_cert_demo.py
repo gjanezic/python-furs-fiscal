@@ -256,6 +256,7 @@ def submit_one_invoice(client: FURSClient, *, tax_number: int, invoice_number: s
         ),
         invoice_amount=Decimal("19.15"),
         payment_amount=Decimal("19.15"),
+        operator_tax_number=tax_number,
         taxes_per_seller=[
             TaxesPerSeller(
                 vat=[

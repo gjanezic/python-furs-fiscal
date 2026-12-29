@@ -85,10 +85,13 @@ TEST_TLS_BUNDLE = TEST_CERTS_DIR / "sigov-ca-bundle.pem"
 
 # FURS-published certs for the *production* environment.
 PROD_DAVPOTRAC_CER = PROD_CERTS_DIR / "DavPotRac_2025.cer"
-PROD_BLAGAJNE_CER = PROD_CERTS_DIR / "blagajne.fu.gov.si_2025.cer"
+PROD_BLAGAJNE_CER = PROD_CERTS_DIR / "blagajne.fu.gov.si.cer"
 PROD_SIGOV_CA = PROD_CERTS_DIR / "sigov-ca2.xcert.crt"
 PROD_SI_TRUST_ROOT = PROD_CERTS_DIR / "si-trust-root.crt"
 PROD_TLS_BUNDLE = PROD_CERTS_DIR / "sigov-ca-bundle.pem"
+
+# The copy that ships in the package and backs verify_tls=True.
+PACKAGED_TLS_BUNDLE = _REPO_ROOT / "furs_fiscal" / "certs" / "sigov-ca-bundle.pem"
 
 
 @pytest.fixture(scope="module")
@@ -348,6 +351,7 @@ def _real_invoice() -> Invoice:
         ),
         invoice_amount=Decimal("19.15"),
         payment_amount=Decimal("19.15"),
+        operator_tax_number=12345678,
         taxes_per_seller=[
             TaxesPerSeller(
                 vat=[
@@ -527,6 +531,14 @@ def test_tls_bundle_contains_intermediate_and_root(bundle_path: Path):
     assert ctx is not None
 
 
+def test_packaged_tls_bundle_matches_published_chain():
+    """The bundle behind ``verify_tls=True`` must not drift from the
+    published chain that the expiry surveillance below watches."""
+    if not PROD_TLS_BUNDLE.exists():
+        pytest.skip(f"bundle not present at {PROD_TLS_BUNDLE}")
+    assert PACKAGED_TLS_BUNDLE.read_bytes() == PROD_TLS_BUNDLE.read_bytes()
+
+
 def test_test_tls_bundle_validates_test_blagajne_cert():
     """Use the test trust bundle to validate the published
     ``blagajne-test.fu.gov.si`` cert — proves the bundle and the server
@@ -620,7 +632,8 @@ def test_pinned_response_key_rejects_responses_signed_by_other_keys(
     reason="set FURS_LIVE_TEST=1 to hit blagajne-test.fu.gov.si:9002",
 )
 def test_live_echo_against_furs_test_endpoint(real_p12_data):
-    """Round-trip a plain ``EchoRequest`` through the FURS test endpoint.
+    """Round-trip a plain ``EchoRequest`` through the FURS test endpoint,
+    with the default ``verify_tls=True`` (bundled SIGOV-CA chain).
 
     Unlike every other FURS endpoint the echo body is not a JWS, so
     response signature verification never runs — it's a pure
@@ -629,18 +642,11 @@ def test_live_echo_against_furs_test_endpoint(real_p12_data):
     endpoints. Useful as a fast canary that surfaces TLS / cipher / DNS
     breakage independently of FURS schema or signing logic.
     """
-    if not TEST_TLS_BUNDLE.exists():
-        pytest.skip(
-            "specs/test_certs/sigov-ca-bundle.pem is required for the "
-            "TLS-pinned live echo test"
-        )
-
     with FURSClient(
         p12_data=real_p12_data,
         p12_password=REAL_P12_PASSWORD,
         production=False,
         request_timeout=30.0,
-        verify_tls=str(TEST_TLS_BUNDLE),
         verify_furs_response="x5c-untrusted",  # echo isn't signed; mode is unused
     ) as client:
         assert client.echo("furs") == "furs"
@@ -705,7 +711,7 @@ def test_live_register_business_premise_against_furs_test_endpoint(real_p12_data
 # Workflow when one of these turns yellow::
 #
 #     make refresh-test-certs                    # for *TEST_*.cer / TEST_TLS_BUNDLE
-#     make refresh-prod-certs PROD_YEAR=<YYYY>   # for *PROD_*.cer / PROD_TLS_BUNDLE
+#     make refresh-prod-certs                    # for *PROD_*.cer / PROD_TLS_BUNDLE
 #
 # then commit the updated files in ``specs/{test,prod}_certs/`` and
 # update ``test_furs_published_cert_loads_and_has_expected_cn`` if FURS
@@ -744,10 +750,10 @@ def _check_expiry(label: str, expires: datetime, refresh_hint: str) -> None:
         (TEST_BLAGAJNE_CER, "make refresh-test-certs"),
         (TEST_SIGOV_CA, "make refresh-test-certs"),
         (TEST_SI_TRUST_ROOT, "make refresh-test-certs"),
-        (PROD_DAVPOTRAC_CER, "make refresh-prod-certs PROD_YEAR=<YYYY>"),
-        (PROD_BLAGAJNE_CER, "make refresh-prod-certs PROD_YEAR=<YYYY>"),
-        (PROD_SIGOV_CA, "make refresh-prod-certs PROD_YEAR=<YYYY>"),
-        (PROD_SI_TRUST_ROOT, "make refresh-prod-certs PROD_YEAR=<YYYY>"),
+        (PROD_DAVPOTRAC_CER, "make refresh-prod-certs PROD_SIGNING_YEAR=<YYYY>"),
+        (PROD_BLAGAJNE_CER, "make refresh-prod-certs"),
+        (PROD_SIGOV_CA, "make refresh-prod-certs"),
+        (PROD_SI_TRUST_ROOT, "make refresh-prod-certs"),
     ],
 )
 def test_furs_published_cert_expiry(path: Path, refresh_target: str):

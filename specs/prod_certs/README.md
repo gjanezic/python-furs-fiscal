@@ -10,20 +10,17 @@ p12_password=...)`.
 
 | File                            | Purpose                                                                       | Source |
 |---------------------------------|-------------------------------------------------------------------------------|--------|
-| `blagajne.fu.gov.si_2025.cer`   | Server-side TLS cert for the production endpoint. Reference only.             | `https://www.datoteke.fu.gov.si/dpr/files/blagajne.fu.gov.si_2025.cer` |
+| `blagajne.fu.gov.si.cer`        | Server-side TLS cert for the production endpoint. Reference only.             | `https://www.datoteke.fu.gov.si/dpr/files/blagajne.fu.gov.si.cer` |
 | `DavPotRac_2025.cer`            | FURS response-signing public key. Used as `verify_furs_response=True` pin.   | `https://www.datoteke.fu.gov.si/dpr/files/DavPotRac_2025.cer` |
 | `sigov-ca2.xcert.crt`           | Intermediate CA — `SIGOV-CA` (DER, identical to test).                        | `https://www.si-trust.gov.si/assets/si-trust-root/povezovalni-podrejeni/sigovca-2/sigov-ca2.xcert.crt` |
 | `si-trust-root.crt`             | Root CA — `SI-TRUST Root` (DER, identical to test).                           | `https://www.si-trust.gov.si/assets/si-trust-root/korensko-potrdilo/si-trust-root.crt` |
-| `sigov-ca-bundle.pem`           | `sigov-ca2 + si-trust-root` PEM concatenation for `verify_tls=<path>`.        | Built locally via `openssl x509 -inform DER -outform PEM`. |
+| `sigov-ca-bundle.pem`           | `sigov-ca2 + si-trust-root` PEM concatenation. Shipped as `furs_fiscal/certs/sigov-ca-bundle.pem`, the `verify_tls=True` default. | Built locally via `openssl x509 -inform DER -outform PEM`. |
 
-The `_2025` filename suffix on the FURS-published server / signing
-certs is FURS's convention — these are rotated approximately yearly,
-so refresh them annually (and refresh
-`tests/test_real_cert.py::test_furs_published_cert_loads_and_has_expected_cn`
-expectations if a CN ever changes).
-
-See `specs/test_certs/README.md` for re-fetch commands; the production
-files use the same hosts.
+FURS rotates the TLS server cert about yearly, under a stable filename
+since spec v3.3. The signing cert carries its issue year (`_2025`) and is
+valid until July 2030. Re-fetch both with `make refresh-prod-certs`; see
+the top of the `Makefile` for the steps when the signing cert year
+changes.
 
 ## Recommended production wiring
 
@@ -37,7 +34,6 @@ client = FURSClient(
     p12_data=Path("/secure/myco.p12").read_bytes(),
     p12_password="...",
     production=True,
-    verify_tls=str(PROD_CERTS / "sigov-ca-bundle.pem"),
     verify_furs_response=True,
     furs_response_public_key=load_response_public_key(
         PROD_CERTS / "DavPotRac_2025.cer"
@@ -47,4 +43,4 @@ client = FURSClient(
 
 This is the strongest configuration the library supports: every byte on
 the wire is verified against material FURS published, both for the TLS
-chain and for the JWS response signature.
+chain (the default `verify_tls=True`) and for the JWS response signature.

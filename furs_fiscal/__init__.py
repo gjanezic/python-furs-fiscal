@@ -1,4 +1,4 @@
-"""python-furs-fiscal — typed Python client for the Slovenian FURS v3.2 fiscal API."""
+"""python-furs-fiscal — typed Python client for the Slovenian FURS v3.3 fiscal API."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from .models import (
     BPIdentifier,
     BusinessPremise,
     FlatRateCompensation,
+    FURSOperatorMissingWarning,
     Geolocation,
     Header,
     Invoice,
@@ -50,7 +51,7 @@ from .transport import (
 from .trust import load_furs_certificate, load_response_public_key
 from .zoi import calculate_zoi, prepare_printable
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 __all__ = [
     "__version__",
@@ -59,6 +60,7 @@ __all__ = [
     # Endpoints / warnings
     "FURS_PRODUCTION_ENDPOINT",
     "FURS_TEST_ENDPOINT",
+    "FURSOperatorMissingWarning",
     "FURSResponseChainNotVerifiedWarning",
     "FURSTLSVerificationDisabledWarning",
     # Models

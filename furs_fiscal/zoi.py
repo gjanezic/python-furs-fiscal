@@ -45,9 +45,10 @@ from .models import (
 _AMOUNT_QUANT = Decimal("0.01")
 _ZOI_DATE_FORMAT = "%d.%m.%Y %H:%M:%S"
 
-_INVOICE_NUMBER_RE = re.compile(r"^[1-9][0-9]{0,19}$")
-_IDENTIFIER_RE = re.compile(r"^[0-9a-zA-Z]{1,20}$")
-_ZOI_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+# Used with fullmatch(): "$" with match() would also accept a trailing newline.
+_INVOICE_NUMBER_RE = re.compile(r"[1-9][0-9]{0,19}")
+_IDENTIFIER_RE = re.compile(r"[0-9a-zA-Z]{1,20}")
+_ZOI_RE = re.compile(r"[0-9a-fA-F]{32}")
 
 
 def calculate_zoi(
@@ -73,11 +74,11 @@ def calculate_zoi(
     issued_dt_lju = _to_ljubljana_datetime(issued_date)
     amount = _check_amount(_coerce_to_decimal(invoice_amount))
 
-    if not _INVOICE_NUMBER_RE.match(str(invoice_number)):
+    if not _INVOICE_NUMBER_RE.fullmatch(str(invoice_number)):
         raise ValueError("invoice_number must be digits only, no leading zero")
-    if not _IDENTIFIER_RE.match(str(business_premise_id)):
+    if not _IDENTIFIER_RE.fullmatch(str(business_premise_id)):
         raise ValueError("business_premise_id must be alphanumeric, 1..20 chars")
-    if not _IDENTIFIER_RE.match(str(electronic_device_id)):
+    if not _IDENTIFIER_RE.fullmatch(str(electronic_device_id)):
         raise ValueError("electronic_device_id must be alphanumeric, 1..20 chars")
 
     content = "{tax}{issued}{invoice}{premise}{device}{amount}".format(
@@ -111,7 +112,7 @@ def prepare_printable(
     ``issued_date`` MUST be timezone-aware. It is converted to Europe/Ljubljana
     before formatting per spec.
     """
-    if not _ZOI_RE.match(zoi):
+    if not _ZOI_RE.fullmatch(zoi):
         raise ValueError("zoi must be a 32-character hexadecimal string")
     if not isinstance(tax_number, int) or not (10000000 <= tax_number <= 99999999):
         raise ValueError("tax_number must be an 8-digit integer (10000000..99999999)")

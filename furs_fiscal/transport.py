@@ -9,9 +9,11 @@ Differences from the 1.x ``Connector``:
   the SSLContext for the connector's lifetime. The 1.x pattern of
   ``NamedTemporaryFile(delete=False)`` leaving PEMs on disk for the entire
   connector lifetime is gone.
-* **Secure-by-default TLS.** ``verify_tls`` defaults to ``True`` (system CA
-  store). Passing ``False`` is supported only with an explicit warning so
-  the legacy escape hatch stays available for offline tests.
+* **Secure-by-default TLS.** ``verify_tls`` defaults to ``True``, which pins
+  the server to the bundled SIGOV-CA / SI-TRUST Root chain. FURS certificates
+  are not issued by a publicly trusted CA, so the system store cannot verify
+  them. Passing ``False`` is supported only with an explicit warning so the
+  legacy escape hatch stays available for offline tests.
 * **Secure-by-default response verification.** ``verify_furs_response``
   defaults to ``'x5c-untrusted'`` — the response signature is checked using
   the cert embedded in the ``x5c`` JWS header. That is signature
@@ -29,6 +31,7 @@ import tempfile
 import time
 import warnings
 from datetime import datetime, timezone
+from importlib import resources
 from typing import Any, Literal
 
 import httpx
@@ -41,16 +44,17 @@ from cryptography.hazmat.primitives.serialization.pkcs12 import load_pkcs12
 from .exceptions import (
     FURSConnectionError,
     FURSResponseError,
-    from_furs_error,
+    from_error_block,
 )
+from .models import Header
 
 FURS_TEST_ENDPOINT = "https://blagajne-test.fu.gov.si:9002"
 FURS_PRODUCTION_ENDPOINT = "https://blagajne.fu.gov.si:9003"
 
-# Spec sec. 6.2 (v3.2) restricts TLS to AEAD ECDHE/DHE-RSA suites. This OpenSSL
-# cipher string selects the intersection of the test (6.2.1, active 2.4.2026)
-# and production (6.2.2, active until 12.5.2026) lists, all of which the FURS
-# server's RSA cert can negotiate. The ``+aRSA`` qualifier requires RSA
+# Spec sec. 6.2 (v3.3) publishes one cipher list, identical for test (6.2.1)
+# and production (6.2.2). This OpenSSL cipher string selects its AES-GCM suites
+# with forward secrecy (ECDHE/DHE-RSA) and leaves out the weaker CBC and static
+# RSA suites FURS still accepts. The ``+aRSA`` qualifier requires RSA
 # authentication, dropping unreachable ECDSA / DSS-keyed AEAD suites that
 # OpenSSL would otherwise advertise (FURS issues an RSA cert; ECDSA / DSS
 # variants cannot negotiate against it). TLS 1.3 cipher suites are configured
@@ -92,11 +96,21 @@ class FURSResponseChainNotVerifiedWarning(UserWarning):
     """Emitted when a response is verified via the x5c header without a trust anchor."""
 
 
+def _with_fresh_header(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return ``payload`` with a new ``MessageID`` and ``DateTime``.
+
+    Spec R_1.0 / P_1.0: every message needs a unique MessageID, explicitly
+    including messages that are resent because of an error.
+    """
+    ((name, envelope),) = payload.items()
+    return {name: {**envelope, "Header": Header().to_wire()}}
+
+
 def _load_ssl_context_with_client_cert(
     *,
     p12_data: bytes,
     p12_password: str,
-    verify_tls: bool | str,
+    verify_tls: bool | str | os.PathLike[str],
 ) -> tuple[ssl.SSLContext, RSAPrivateKey, x509.Certificate]:
     """Return ``(ssl_ctx, private_key, certificate)`` with mTLS configured.
 
@@ -117,20 +131,21 @@ def _load_ssl_context_with_client_cert(
         warnings.warn(
             "FURS connector created with TLS verification disabled. The FURS "
             "spec requires verifying the server certificate against the "
-            "SIGOV-CA chain. Pass verify_tls=True or a CA bundle path.",
+            "SIGOV-CA chain. Pass verify_tls=True (bundled SIGOV-CA chain) or "
+            "a CA bundle path.",
             FURSTLSVerificationDisabledWarning,
             stacklevel=3,
         )
-    elif isinstance(verify_tls, str):
+    elif isinstance(verify_tls, (str, os.PathLike)):
         ctx = ssl.create_default_context(cafile=verify_tls)
     else:
-        ctx = ssl.create_default_context()
+        bundle = resources.files("furs_fiscal").joinpath("certs/sigov-ca-bundle.pem")
+        ctx = ssl.create_default_context(cadata=bundle.read_text(encoding="ascii"))
 
     # Spec sec. 2 disables TLS 1.0 (since 30.6.2018) and TLS 1.1 (since
     # 23.4.2019) and explicitly allows only TLS 1.2 and 1.3. Pin the floor so
-    # an unusual OpenSSL build can't downgrade. Spec sec. 6.2 (v3.2) lists the
-    # accepted cipher suites; we restrict TLS 1.2 to the AEAD subset present
-    # in both the test (6.2.1) and production (6.2.2) lists.
+    # an unusual OpenSSL build can't downgrade. Spec sec. 6.2 (v3.3) lists the
+    # accepted cipher suites; see FURS_TLS_CIPHERS for the subset we offer.
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.set_ciphers(FURS_TLS_CIPHERS)
 
@@ -174,7 +189,7 @@ class Connector:
         p12_password: str,
         production: bool,
         request_timeout: float = 10.0,
-        verify_tls: bool | str = True,
+        verify_tls: bool | str | os.PathLike[str] = True,
         verify_furs_response: VerifyMode = "x5c-untrusted",
         furs_response_public_key: bytes | str | None = None,
         proxy: str | None = None,
@@ -264,16 +279,21 @@ class Connector:
         ``FURSSystemError`` / S100). Schema / signature / certificate
         errors are deterministic and never retried — a fresh attempt
         would just generate the same Error envelope.
-        """
-        token = jwt.encode(
-            payload,
-            key=self.private_key,
-            headers=self._jws_header(),
-            algorithm="RS256",
-        )
 
+        Each retry is sent and signed as a new message, with its own
+        ``MessageID`` and ``DateTime`` (spec R_1.0 / P_1.0). The record
+        itself is resent unchanged.
+        """
         last_exc: Exception | None = None
         for attempt in range(self._retries + 1):
+            if attempt:
+                payload = _with_fresh_header(payload)
+            token = jwt.encode(
+                payload,
+                key=self.private_key,
+                headers=self._jws_header(),
+                algorithm="RS256",
+            )
             try:
                 return self._post_once(path=path, token=token)
             except FURSConnectionError as exc:
@@ -362,7 +382,13 @@ class Connector:
 
     def _decode_response_token(self, token: str) -> dict[str, Any]:
         if self._verify_furs_response is False:
-            return jwt.decode(token, options={"verify_signature": False})
+            try:
+                return jwt.decode(token, options={"verify_signature": False})
+            except jwt.PyJWTError as exc:
+                raise FURSConnectionError(
+                    f"FURS response JWT could not be parsed: {exc}",
+                    code="INVALID_RESPONSE",
+                ) from exc
 
         if self._verify_furs_response is True:
             try:
@@ -441,4 +467,4 @@ class Connector:
         envelope = decoded[next(iter(decoded))]
         error = envelope.get("Error") if isinstance(envelope, dict) else None
         if error:
-            raise from_furs_error(error["ErrorCode"], error["ErrorMessage"])
+            raise from_error_block(error)

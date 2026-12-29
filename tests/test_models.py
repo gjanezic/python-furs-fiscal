@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -15,6 +16,7 @@ from furs_fiscal import (
     BPIdentifier,
     BusinessPremise,
     FlatRateCompensation,
+    FURSOperatorMissingWarning,
     Geolocation,
     Header,
     Invoice,
@@ -56,8 +58,22 @@ def _make_minimal_invoice(**overrides) -> Invoice:
         taxes_per_seller=[TaxesPerSeller(nontaxable_amount=Decimal("0.00"))],
         protected_id="34905bcff14b381039af2e9d7eee54bb",
     )
+    if "foreign_operator" not in overrides:
+        base["operator_tax_number"] = 12345678
     base.update(overrides)
     return Invoice(**base)
+
+
+@pytest.mark.parametrize("huge", ["1E30", "-1E30"])
+def test_numbers_beyond_decimal_precision_are_validation_errors(huge):
+    """quantize() raises decimal.InvalidOperation for these, which pydantic
+    would let through as a raw exception."""
+    with pytest.raises(ValidationError, match="outside FURS schema range"):
+        _make_minimal_invoice(invoice_amount=huge)
+    with pytest.raises(ValidationError, match="outside FURS schema range"):
+        VATAmount(tax_rate=huge, taxable_amount=1, tax_amount=1)
+    with pytest.raises(ValidationError, match="geolocation outside"):
+        Geolocation(latitude=huge, longitude=1)
 
 
 class TestAmountValidation:
@@ -217,6 +233,24 @@ class TestIdentifierConstraints:
         with pytest.raises(ValidationError):
             _make_minimal_invoice(protected_id="not-hex")
 
+    def test_only_sales_book_numbers_may_have_leading_zeros(self):
+        """R_3.4.3 forbids them for electronic devices, R_4.3 does not."""
+        book = SalesBookIdentifier(
+            invoice_number="0612", set_number="03", serial_number="5001-0001018"
+        )
+        assert book.to_wire()["InvoiceNumber"] == "0612"
+        with pytest.raises(ValidationError):
+            InvoiceIdentifier(
+                business_premise_id="BP1", electronic_device_id="B1", invoice_number="0612"
+            )
+
+    @pytest.mark.parametrize("number", ["", "0" * 21, "06-12", "0612\n"])
+    def test_sales_book_number_stays_numeric_and_bounded(self, number):
+        with pytest.raises(ValidationError):
+            SalesBookIdentifier(
+                invoice_number=number, set_number="03", serial_number="5001-0001018"
+            )
+
     def test_set_number_must_be_exactly_2_chars(self):
         with pytest.raises(ValidationError):
             SalesBookIdentifier(invoice_number="11", set_number="3", serial_number="0001-0001012")
@@ -275,6 +309,21 @@ class TestOperatorRules:
     def test_only_foreign_operator_ok(self):
         inv = _make_minimal_invoice(foreign_operator=True)
         assert inv.foreign_operator is True
+
+    @pytest.mark.parametrize("foreign_operator", [None, False])
+    def test_missing_operator_warns(self, foreign_operator):
+        """R_3.10 / R_3.11 require one of the two, the JSON schema neither."""
+        with pytest.warns(FURSOperatorMissingWarning) as caught:
+            _make_minimal_invoice(foreign_operator=foreign_operator)
+        assert caught[0].filename == __file__
+
+    @pytest.mark.parametrize(
+        "operator", [{"operator_tax_number": 12345678}, {"foreign_operator": True}]
+    )
+    def test_identified_operator_does_not_warn(self, operator):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FURSOperatorMissingWarning)
+            wrap_invoice(_make_minimal_invoice(**operator))
 
 
 # ---------------------------------------------------------------------------

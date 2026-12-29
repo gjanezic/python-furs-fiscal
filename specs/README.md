@@ -1,6 +1,6 @@
-# FURS Technical Specification v3.2 Text Extract
+# FURS Technical Specification v3.3 Text Extract
 
-Source PDF: [`specs/TehnicnaDokumentacijaVer3.2.pdf`](TehnicnaDokumentacijaVer3.2.pdf)
+Source PDF: [`specs/TehnicnaDokumentacijaVer3.3.pdf`](TehnicnaDokumentacijaVer3.3.pdf)
 
 Official schemas and examples downloaded from the eDavki "Sheme in primeri" section:
 
@@ -11,7 +11,7 @@ Official schemas and examples downloaded from the eDavki "Sheme in primeri" sect
 Generated with `pdftotext -layout` for repository-local searching and agent review. Regenerate with:
 
 ```sh
-pdftotext -layout specs/TehnicnaDokumentacijaVer3.2.pdf specs/TehnicnaDokumentacijaVer3.2.txt
+pdftotext -layout specs/TehnicnaDokumentacijaVer3.3.pdf specs/TehnicnaDokumentacijaVer3.3.txt
 ```
 
 Schema/example files can be refreshed from the official links listed at:

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "furs_fiscal"
-version = "2.0.0"
-description = "Typed Python client for the Slovenian FURS v3.2 fiscal-verification web service."
+version = "2.1.0"
+description = "Typed Python client for the Slovenian FURS v3.3 fiscal-verification web service."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -47,7 +47,7 @@ dev = [
 
 [project.urls]
 Homepage = "https://github.com/boris-savic/python_furs_fiscal"
-Specification = "https://www.datoteke.fu.gov.si/dpr/files/TehnicnaDokumentacijaVer3.2.pdf"
+Specification = "https://www.datoteke.fu.gov.si/dpr/files/TehnicnaDokumentacijaVer3.3.pdf"
 
 [tool.hatch.build.targets.wheel]
 packages = ["furs_fiscal"]
