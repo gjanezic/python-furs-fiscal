@@ -32,8 +32,10 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
+from .exceptions import FURSValidationError
 from .models import (
     Identifier,
+    InvoiceIdentifier,
     InvoiceNumberStr,
     TaxNumber,
     ZOIHex,
@@ -42,13 +44,13 @@ from .models import (
     _to_ljubljana_datetime,
 )
 
-_AMOUNT_QUANT = Decimal("0.01")
 _ZOI_DATE_FORMAT = "%d.%m.%Y %H:%M:%S"
-
-# Used with fullmatch(): "$" with match() would also accept a trailing newline.
-_INVOICE_NUMBER_RE = re.compile(r"[1-9][0-9]{0,19}")
-_IDENTIFIER_RE = re.compile(r"[0-9a-zA-Z]{1,20}")
 _ZOI_RE = re.compile(r"[0-9a-fA-F]{32}")
+
+
+def _check_tax_number(tax_number: TaxNumber) -> None:
+    if not isinstance(tax_number, int) or not (10000000 <= tax_number <= 99999999):
+        raise FURSValidationError("tax_number must be an 8-digit integer (10000000..99999999)")
 
 
 def calculate_zoi(
@@ -67,27 +69,20 @@ def calculate_zoi(
     cannot accidentally produce a ZOI that disagrees with what they later
     submit. ``issued_date`` must be timezone-aware.
     """
-    # Run the same validation pydantic models would: tz-aware dt, in-range
-    # tax/identifier/invoice_number, valid Decimal amount.
-    if not isinstance(tax_number, int) or not (10000000 <= tax_number <= 99999999):
-        raise ValueError("tax_number must be an 8-digit integer (10000000..99999999)")
+    if not isinstance(private_key, RSAPrivateKey):
+        raise FURSValidationError("private_key must be an RSA private key")
+    _check_tax_number(tax_number)
     issued_dt_lju = _to_ljubljana_datetime(issued_date)
     amount = _check_amount(_coerce_to_decimal(invoice_amount))
-
-    if not _INVOICE_NUMBER_RE.fullmatch(str(invoice_number)):
-        raise ValueError("invoice_number must be digits only, no leading zero")
-    if not _IDENTIFIER_RE.fullmatch(str(business_premise_id)):
-        raise ValueError("business_premise_id must be alphanumeric, 1..20 chars")
-    if not _IDENTIFIER_RE.fullmatch(str(electronic_device_id)):
-        raise ValueError("electronic_device_id must be alphanumeric, 1..20 chars")
-
-    content = "{tax}{issued}{invoice}{premise}{device}{amount}".format(
-        tax=tax_number,
-        issued=issued_dt_lju.strftime(_ZOI_DATE_FORMAT),
-        invoice=invoice_number,
-        premise=business_premise_id,
-        device=electronic_device_id,
-        amount=amount.quantize(_AMOUNT_QUANT),
+    identifier = InvoiceIdentifier(
+        invoice_number=invoice_number,
+        business_premise_id=business_premise_id,
+        electronic_device_id=electronic_device_id,
+    )
+    content = (
+        f"{tax_number}{issued_dt_lju.strftime(_ZOI_DATE_FORMAT)}"
+        f"{identifier.invoice_number}{identifier.business_premise_id}"
+        f"{identifier.electronic_device_id}{amount:.2f}"
     )
 
     signature = private_key.sign(
@@ -107,15 +102,14 @@ def prepare_printable(
     """Build the printable QR / Code-128 / PDF-417 payload.
 
     Format: 39-digit decimal ZOI || 8-digit tax number || yymmddHHMMSS ||
-    Luhn check digit (``sum(digits) mod 10``) — total 60 digits.
+    control digit (``sum(digits) mod 10``, sec. 11) — total 60 digits.
 
     ``issued_date`` MUST be timezone-aware. It is converted to Europe/Ljubljana
     before formatting per spec.
     """
-    if not _ZOI_RE.fullmatch(zoi):
-        raise ValueError("zoi must be a 32-character hexadecimal string")
-    if not isinstance(tax_number, int) or not (10000000 <= tax_number <= 99999999):
-        raise ValueError("tax_number must be an 8-digit integer (10000000..99999999)")
+    if not isinstance(zoi, str) or not _ZOI_RE.fullmatch(zoi):
+        raise FURSValidationError("zoi must be a 32-character hexadecimal string")
+    _check_tax_number(tax_number)
     issued_dt_lju = _to_ljubljana_datetime(issued_date)
 
     zoi_base10 = str(int(zoi, 16)).zfill(39)

@@ -32,10 +32,11 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "cryptography>=41.0",
+    "cryptography>=42.0",
     "PyJWT>=2.8",
-    "httpx>=0.25",
+    "httpx>=0.26",
     "pydantic>=2.6",
+    "simplejson>=3.19",
 ]
 
 [project.optional-dependencies]
@@ -56,6 +57,7 @@ packages = ["furs_fiscal"]
 include = [
     "furs_fiscal/**",
     "tests/**",
+    "demos/*.py",
     "specs/schemas/**",
     "specs/examples/**",
     "specs/README.md",

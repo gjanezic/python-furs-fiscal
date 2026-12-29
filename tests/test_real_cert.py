@@ -62,7 +62,7 @@ from furs_fiscal import (
 )
 from furs_fiscal.exceptions import FURSConnectionError
 from furs_fiscal.models import LJUBLJANA
-from furs_fiscal.transport import _load_ssl_context_with_client_cert
+from furs_fiscal.transport import _check_signer, _load_ssl_context_with_client_cert
 
 # ---------------------------------------------------------------------------
 # Fixture: real FURS *TESTNO PODJETJE 1211* p12
@@ -107,6 +107,14 @@ def real_p12_data() -> bytes:
 # ---------------------------------------------------------------------------
 # Helper: forge a FURS-style x5c-signed response token so x5c-untrusted accepts it
 # ---------------------------------------------------------------------------
+
+
+_EOR = "b5f1c310-3dea-4331-82f8-d2dc72d9d018"
+
+
+def _response_header(token: str) -> dict:
+    payload = jwt.decode(token, options={"verify_signature": False})
+    return next(iter(payload.values()))["Header"]
 
 
 def _signed_response_token(payload: dict) -> str:
@@ -249,6 +257,7 @@ def _client_with_handler(p12_data: bytes, handler) -> FURSClient:
         p12_data=p12_data,
         p12_password=REAL_P12_PASSWORD,
         production=False,
+        verify_furs_response="x5c-untrusted",
         transport=httpx.MockTransport(handler),
     )
 
@@ -267,8 +276,8 @@ def test_jws_header_uses_real_cert_metadata(real_p12_data):
                 "token": _signed_response_token(
                     {
                         "InvoiceResponse": {
-                            "Header": {"MessageID": "x", "DateTime": "2026-04-25T10:00:00"},
-                            "UniqueInvoiceID": "EOR-OFFLINE",
+                            "Header": _response_header(body["token"]),
+                            "UniqueInvoiceID": _EOR,
                         }
                     }
                 )
@@ -307,8 +316,8 @@ def test_jws_signature_round_trips_through_real_cert_pubkey(real_p12_data):
                 "token": _signed_response_token(
                     {
                         "InvoiceResponse": {
-                            "Header": {"MessageID": "x", "DateTime": "2026-04-25T10:00:00"},
-                            "UniqueInvoiceID": "EOR-OFFLINE",
+                            "Header": _response_header(body["token"]),
+                            "UniqueInvoiceID": _EOR,
                         }
                     }
                 )
@@ -379,8 +388,8 @@ def test_invoice_payload_uses_real_tax_number(real_p12_data):
                 "token": _signed_response_token(
                     {
                         "InvoiceResponse": {
-                            "Header": {"MessageID": "x", "DateTime": "2026-04-25T10:00:00"},
-                            "UniqueInvoiceID": "EOR-1",
+                            "Header": _response_header(body["token"]),
+                            "UniqueInvoiceID": _EOR,
                         }
                     }
                 )
@@ -392,7 +401,7 @@ def test_invoice_payload_uses_real_tax_number(real_p12_data):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FURSResponseChainNotVerifiedWarning)
             eor = client.submit_invoice(_real_invoice())
-        assert eor == "EOR-1"
+        assert eor == _EOR
     finally:
         client.close()
 
@@ -424,7 +433,7 @@ def test_business_premise_payload_uses_real_tax_number(real_p12_data):
                 "token": _signed_response_token(
                     {
                         "BusinessPremiseResponse": {
-                            "Header": {"MessageID": "x", "DateTime": "2026-04-25T10:00:00"},
+                            "Header": _response_header(body["token"]),
                         }
                     }
                 )
@@ -561,7 +570,7 @@ def test_test_tls_bundle_validates_test_blagajne_cert():
     )
     assert issuer is not None, (
         f"server cert issuer {server_cert.issuer.rfc4514_string()!r} "
-        f"not present in {bundle_path}"
+        f"not present in {TEST_TLS_BUNDLE}"
     )
     issuer.public_key().verify(
         server_cert.signature,
@@ -574,6 +583,16 @@ def test_test_tls_bundle_validates_test_blagajne_cert():
 # ---------------------------------------------------------------------------
 # 6. Pinned-response mode using the *real* FURS public key
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path,production", [(TEST_DAVPOTRAC_CER, False), (PROD_DAVPOTRAC_CER, True)]
+)
+def test_published_response_signer_matches_only_its_environment(path, production):
+    cert = _load_furs_cer(path)
+    _check_signer(cert, production=production)
+    with pytest.raises(FURSConnectionError, match="expected signer"):
+        _check_signer(cert, production=not production)
 
 
 @pytest.mark.parametrize(
@@ -628,7 +647,7 @@ def test_pinned_response_key_rejects_responses_signed_by_other_keys(
 
 
 @pytest.mark.skipif(
-    not os.environ.get("FURS_LIVE_TEST"),
+    os.environ.get("FURS_LIVE_TEST") != "1",
     reason="set FURS_LIVE_TEST=1 to hit blagajne-test.fu.gov.si:9002",
 )
 def test_live_echo_against_furs_test_endpoint(real_p12_data):
@@ -647,13 +666,12 @@ def test_live_echo_against_furs_test_endpoint(real_p12_data):
         p12_password=REAL_P12_PASSWORD,
         production=False,
         request_timeout=30.0,
-        verify_furs_response="x5c-untrusted",  # echo isn't signed; mode is unused
     ) as client:
         assert client.echo("furs") == "furs"
 
 
 @pytest.mark.skipif(
-    not os.environ.get("FURS_LIVE_TEST"),
+    os.environ.get("FURS_LIVE_TEST") != "1",
     reason="set FURS_LIVE_TEST=1 to hit blagajne-test.fu.gov.si:9002",
 )
 def test_live_register_business_premise_against_furs_test_endpoint(real_p12_data):
@@ -680,7 +698,7 @@ def test_live_register_business_premise_against_furs_test_endpoint(real_p12_data
         tax_number=REAL_P12_TAX_NUMBER,
         business_premise_id="REALBP1",
         bp_identifier=BPIdentifier(premise_type="A"),
-        validity_date=date.today(),
+        validity_date=datetime.now(LJUBLJANA).date(),
         software_supplier=[SoftwareSupplier(tax_number=24564444)],
         special_notes="python-furs-fiscal live integration test (pinned)",
     )
@@ -720,14 +738,6 @@ def test_live_register_business_premise_against_furs_test_endpoint(real_p12_data
 CERT_EXPIRY_WARNING_DAYS = 30
 
 
-def _cert_not_valid_after_utc(cert: x509.Certificate) -> datetime:
-    # Mirror the safe pattern used in furs_fiscal/transport.py so this
-    # works on both cryptography <42 and >=42.
-    return getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(
-        tzinfo=timezone.utc
-    )
-
-
 def _check_expiry(label: str, expires: datetime, refresh_hint: str) -> None:
     days_left = (expires - datetime.now(tz=timezone.utc)).days
     assert days_left > 0, (
@@ -763,7 +773,7 @@ def test_furs_published_cert_expiry(path: Path, refresh_target: str):
     cert = _load_furs_cer(path)
     _check_expiry(
         label=path.name,
-        expires=_cert_not_valid_after_utc(cert),
+        expires=cert.not_valid_after_utc,
         refresh_hint=f"refresh via `{refresh_target}`",
     )
 
@@ -782,6 +792,6 @@ def test_real_p12_client_cert_expiry(real_p12_data):
     )
     _check_expiry(
         label="10492682-2.p12 (TESTNO PODJETJE 1211)",
-        expires=_cert_not_valid_after_utc(cert),
+        expires=cert.not_valid_after_utc,
         refresh_hint="re-issue via FURS eDavki and replace specs/test_certs/10492682-2.p12",
     )

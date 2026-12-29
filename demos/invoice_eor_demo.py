@@ -19,7 +19,7 @@ Run::
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -50,6 +50,7 @@ def main() -> int:
         production=False,
     ) as client:
         issued = datetime.now(tz=timezone.utc)
+        amount = Decimal("77.21")
 
         zoi = client.calculate_zoi(
             tax_number=TAX_NUMBER,
@@ -57,7 +58,7 @@ def main() -> int:
             invoice_number="11",
             business_premise_id=BP_ID,
             electronic_device_id=DEVICE_ID,
-            invoice_amount=Decimal("66.71"),
+            invoice_amount=amount,
         )
         print(f"ZOI: {zoi}")
 
@@ -84,7 +85,8 @@ def main() -> int:
             ]
         )
 
-        # Reference two earlier invoices on the same premise/device.
+        # In a real correction, read the original issue times from your records.
+        originals = [(9, issued - timedelta(days=2)), (10, issued - timedelta(days=1))]
         reference_invoices = [
             ReferenceInvoice(
                 reference_invoice_identifier=InvoiceIdentifier(
@@ -92,9 +94,9 @@ def main() -> int:
                     electronic_device_id=DEVICE_ID,
                     invoice_number=str(n),
                 ),
-                reference_invoice_issue_date_time=issued,
+                reference_invoice_issue_date_time=original_issued,
             )
-            for n in (9, 10)
+            for n, original_issued in originals
         ]
 
         invoice = Invoice(
@@ -106,8 +108,8 @@ def main() -> int:
                 electronic_device_id=DEVICE_ID,
                 invoice_number="11",
             ),
-            invoice_amount=Decimal("66.71"),
-            payment_amount=Decimal("66.71"),
+            invoice_amount=amount,
+            payment_amount=amount,
             taxes_per_seller=[own_taxes],
             operator_tax_number=12345678,
             reference_invoice=reference_invoices,

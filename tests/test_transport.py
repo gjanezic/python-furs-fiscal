@@ -12,6 +12,7 @@ import os
 import ssl
 import warnings
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -36,6 +37,10 @@ from furs_fiscal import (
     FURSSignatureError,
     FURSSystemError,
     FURSTLSVerificationDisabledWarning,
+    Invoice,
+    InvoiceIdentifier,
+    TaxesPerSeller,
+    wrap_invoice,
 )
 from furs_fiscal.exceptions import from_furs_error
 from furs_fiscal.transport import (
@@ -214,7 +219,7 @@ def test_connector_rejects_verify_true_without_pinned_key(p12_data_and_key):
 
 def test_connector_rejects_invalid_verify_mode(p12_data_and_key):
     p12_data, _ = p12_data_and_key
-    with pytest.raises(ValueError, match="must be True, False, or 'x5c-untrusted'"):
+    with pytest.raises(ValueError, match="verify_furs_response must be"):
         Connector(
             p12_data=p12_data,
             p12_password=P12_PASSWORD,
@@ -270,11 +275,103 @@ def _connector_with_mock_transport(
     )
 
 
+_EOR = "8ebaff4a-8e9a-4714-94a0-198aeee37404"
+
+
+def _request_header(request: httpx.Request) -> dict:
+    token = json.loads(request.content)["token"]
+    return jwt.decode(token, options={"verify_signature": False})["InvoiceRequest"]["Header"]
+
+
+def test_default_rejects_untrusted_signer(p12_data_and_key):
+    p12_data, key = p12_data_and_key
+    token = _make_response_token(
+        {"InvoiceResponse": {"Header": _RETRY_PAYLOAD["InvoiceRequest"]["Header"],
+                             "UniqueInvoiceID": _EOR}},
+        key, _build_response_signing_cert(key),
+    )
+    with Connector(
+        p12_data=p12_data, p12_password=P12_PASSWORD, production=False,
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"token": token})),
+    ) as conn:
+        with pytest.raises(FURSConnectionError, match="trusted DavPotRacTEST") as exc:
+            conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
+    assert exc.value.code == "INVALID_SIGNATURE"
+
+
+def test_default_binds_signing_identity_to_environment(p12_data_and_key, monkeypatch, rsa_key):
+    p12_data, client_key = p12_data_and_key
+    issuer = _build_response_signing_cert(rsa_key)
+    monkeypatch.setattr("furs_fiscal.transport._signing_ca", lambda: issuer)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "DavPotRacTEST")]))
+        .issuer_name(issuer.subject)
+        .public_key(client_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(issuer.not_valid_before_utc)
+        .not_valid_after(issuer.not_valid_after_utc)
+        .add_extension(x509.KeyUsage(True, False, False, False, False, False, False, False, False),
+                       critical=True)
+        .sign(rsa_key, hashes.SHA256())
+    )
+    payload = {"InvoiceResponse": {"Header": _RETRY_PAYLOAD["InvoiceRequest"]["Header"],
+                                   "UniqueInvoiceID": _EOR}}
+    token = _make_response_token(payload, client_key, cert)
+
+    def handler(request):
+        return httpx.Response(200, json={"token": token})
+
+    for production in (False, True):
+        with Connector(p12_data=p12_data, p12_password=P12_PASSWORD, production=production,
+                       transport=httpx.MockTransport(handler)) as conn:
+            if production:
+                with pytest.raises(FURSConnectionError, match="expected signer DavPotRac"):
+                    conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
+            else:
+                assert conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD) == payload
+
+
+@pytest.mark.parametrize("amount", [Decimal("99999999999999.99"), Decimal("-99999999999999.99")])
+def test_signed_invoice_preserves_every_cent(p12_data_and_key, amount):
+    p12_data, key = p12_data_and_key
+    payload = wrap_invoice(Invoice(
+        tax_number=10039856,
+        issue_date_time=datetime(2026, 4, 25, tzinfo=timezone.utc),
+        numbering_structure="B",
+        invoice_identifier=InvoiceIdentifier(
+            business_premise_id="BP1", electronic_device_id="B1", invoice_number="1"
+        ),
+        invoice_amount=amount, payment_amount=amount, operator_tax_number=12345678,
+        taxes_per_seller=[TaxesPerSeller(nontaxable_amount=amount)],
+        protected_id="b" * 32,
+    ))
+
+    def handler(request):
+        token = json.loads(request.content)["token"]
+        data = jwt.api_jws.decode(token, key.public_key(), algorithms=["RS256"])
+        invoice = json.loads(data, parse_float=Decimal)["InvoiceRequest"]["Invoice"]
+        assert invoice["InvoiceAmount"] == invoice["PaymentAmount"] == amount
+        assert invoice["TaxesPerSeller"] == [{"NontaxableAmount": amount}]
+        response = {"InvoiceResponse": {"Header": _request_header(request), "UniqueInvoiceID": _EOR}}
+        return httpx.Response(200, json={"token": jwt.encode(response, key, algorithm="RS256")})
+
+    with _connector_with_mock_transport(
+        p12_data, handler, verify_furs_response=True,
+        furs_response_public_key=key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        ),
+    ) as conn:
+        assert conn.post(path="v1/cash_registers/invoices", payload=payload)["InvoiceResponse"]["UniqueInvoiceID"] == _EOR
+
+
 def test_post_decodes_x5c_signed_response(p12_data_and_key):
     p12_data, _ = p12_data_and_key
     response_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     response_cert = _build_response_signing_cert(response_key)
-    expected_payload = {"InvoiceResponse": {"UniqueInvoiceID": "EOR-XYZ"}}
+    expected_payload = {"InvoiceResponse": {
+        "Header": _RETRY_PAYLOAD["InvoiceRequest"]["Header"], "UniqueInvoiceID": _EOR,
+    }}
     response_token = _make_response_token(expected_payload, response_key, response_cert)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -284,7 +381,7 @@ def test_post_decodes_x5c_signed_response(p12_data_and_key):
     try:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            decoded = conn.post(path="v1/cash_registers/invoices", payload={"x": 1})
+            decoded = conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
         assert decoded == expected_payload
         assert any(
             issubclass(w.category, FURSResponseChainNotVerifiedWarning) for w in caught
@@ -300,7 +397,7 @@ def test_post_raises_schema_error_on_s002_envelope(p12_data_and_key):
     response_token = _make_response_token(
         {
             "InvoiceResponse": {
-                "Header": {"MessageID": "x", "DateTime": "2026-04-25T10:00:00"},
+                "Header": _RETRY_PAYLOAD["InvoiceRequest"]["Header"],
                 "Error": {
                     "ErrorCode": "S002",
                     "ErrorMessage": "JSON schema mismatch",
@@ -319,7 +416,7 @@ def test_post_raises_schema_error_on_s002_envelope(p12_data_and_key):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FURSResponseChainNotVerifiedWarning)
             with pytest.raises(FURSSchemaError) as exc:
-                conn.post(path="v1/cash_registers/invoices", payload={"x": 1})
+                conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
         assert exc.value.code == "S002"
     finally:
         conn.close()
@@ -332,7 +429,7 @@ def test_post_raises_signature_error_on_s003(p12_data_and_key):
     response_token = _make_response_token(
         {
             "InvoiceResponse": {
-                "Header": {"MessageID": "x", "DateTime": "2026-04-25T10:00:00"},
+                "Header": _RETRY_PAYLOAD["InvoiceRequest"]["Header"],
                 "Error": {"ErrorCode": "S003", "ErrorMessage": "bad sig"},
             }
         },
@@ -348,7 +445,7 @@ def test_post_raises_signature_error_on_s003(p12_data_and_key):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FURSResponseChainNotVerifiedWarning)
             with pytest.raises(FURSSignatureError):
-                conn.post(path="v1/cash_registers/invoices", payload={})
+                conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
     finally:
         conn.close()
 
@@ -360,7 +457,7 @@ def test_post_raises_certificate_error_on_s004(p12_data_and_key):
     response_token = _make_response_token(
         {
             "InvoiceResponse": {
-                "Header": {"MessageID": "x", "DateTime": "2026-04-25T10:00:00"},
+                "Header": _RETRY_PAYLOAD["InvoiceRequest"]["Header"],
                 "Error": {"ErrorCode": "S004", "ErrorMessage": "unknown cert"},
             }
         },
@@ -376,7 +473,7 @@ def test_post_raises_certificate_error_on_s004(p12_data_and_key):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FURSResponseChainNotVerifiedWarning)
             with pytest.raises(FURSCertificateError):
-                conn.post(path="v1/cash_registers/invoices", payload={})
+                conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
     finally:
         conn.close()
 
@@ -420,7 +517,7 @@ def test_post_handles_non_200_status(p12_data_and_key):
     conn = _connector_with_mock_transport(p12_data, handler)
     try:
         with pytest.raises(FURSConnectionError, match="HTTP 503"):
-            conn.post(path="v1/cash_registers/invoices", payload={})
+            conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
     finally:
         conn.close()
 
@@ -434,9 +531,22 @@ def test_post_handles_missing_token_in_body(p12_data_and_key):
     conn = _connector_with_mock_transport(p12_data, handler)
     try:
         with pytest.raises(FURSConnectionError, match="valid JSON envelope"):
-            conn.post(path="v1/cash_registers/invoices", payload={})
+            conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("x5c", [{"leaf": "bad"}, "bad", [None], ["%%%%"]])
+def test_malformed_signing_certificate_is_a_connection_error(p12_data_and_key, x5c):
+    p12_data, key = p12_data_and_key
+    token = jwt.encode({"InvoiceResponse": {}}, key, headers={"x5c": x5c}, algorithm="RS256")
+    with Connector(
+        p12_data=p12_data, p12_password=P12_PASSWORD, production=False,
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"token": token})),
+    ) as conn:
+        with pytest.raises(FURSConnectionError, match="x5c") as exc:
+            conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
+    assert exc.value.code == "INVALID_RESPONSE"
 
 
 def test_x5c_untrusted_rejects_token_without_x5c_header(p12_data_and_key):
@@ -452,7 +562,7 @@ def test_x5c_untrusted_rejects_token_without_x5c_header(p12_data_and_key):
     conn = _connector_with_mock_transport(p12_data, handler)
     try:
         with pytest.raises(FURSConnectionError, match="x5c"):
-            conn.post(path="v1/cash_registers/invoices", payload={})
+            conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
     finally:
         conn.close()
 
@@ -480,7 +590,7 @@ def test_x5c_untrusted_rejects_expired_certificate(p12_data_and_key):
     conn = _connector_with_mock_transport(p12_data, handler)
     try:
         with pytest.raises(FURSConnectionError, match="validity window"):
-            conn.post(path="v1/cash_registers/invoices", payload={})
+            conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
     finally:
         conn.close()
 
@@ -499,7 +609,7 @@ def test_x5c_untrusted_rejects_signature_from_different_key(p12_data_and_key):
     conn = _connector_with_mock_transport(p12_data, handler)
     try:
         with pytest.raises(FURSConnectionError, match="signature"):
-            conn.post(path="v1/cash_registers/invoices", payload={})
+            conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
     finally:
         conn.close()
 
@@ -527,7 +637,7 @@ def test_pinned_key_mode_rejects_response_signed_by_other_key(p12_data_and_key):
     )
     try:
         with pytest.raises(FURSConnectionError, match="JWS verification failed"):
-            conn.post(path="v1/cash_registers/invoices", payload={})
+            conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
     finally:
         conn.close()
 
@@ -620,49 +730,20 @@ def _connector_with_retry(
         p12_password=P12_PASSWORD,
         production=False,
         retries=retries,
+        verify_furs_response="x5c-untrusted",
         retry_backoff=0.0,  # no real sleep in tests
         transport=httpx.MockTransport(handler),
     )
 
 
-def _ok_response_token() -> str:
-    response_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    response_cert = _build_response_signing_cert(response_key)
-    return _make_response_token(
-        {"InvoiceResponse": {"UniqueInvoiceID": "EOR-OK"}},
-        response_key,
-        response_cert,
-    )
-
-
-def _s100_response_token() -> str:
-    response_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    response_cert = _build_response_signing_cert(response_key)
-    return _make_response_token(
-        {
-            "InvoiceResponse": {
-                "Header": {"MessageID": "x", "DateTime": "2026-04-25T10:00:00"},
-                "Error": {"ErrorCode": "S100", "ErrorMessage": "transient"},
-            }
-        },
-        response_key,
-        response_cert,
-    )
-
-
-def _s001_response_token() -> str:
-    response_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    response_cert = _build_response_signing_cert(response_key)
-    return _make_response_token(
-        {
-            "InvoiceResponse": {
-                "Header": {"MessageID": "x", "DateTime": "2026-04-25T10:00:00"},
-                "Error": {"ErrorCode": "S001", "ErrorMessage": "schema"},
-            }
-        },
-        response_key,
-        response_cert,
-    )
+def _reply(request: httpx.Request, key: rsa.RSAPrivateKey, error: str | None = None):
+    body = {"Header": _request_header(request)}
+    if error:
+        body["Error"] = {"ErrorCode": error}
+    else:
+        body["UniqueInvoiceID"] = _EOR
+    token = _make_response_token({"InvoiceResponse": body}, key, _build_response_signing_cert(key))
+    return httpx.Response(200, json={"token": token})
 
 
 _RETRY_PAYLOAD = {
@@ -709,7 +790,8 @@ def test_error_without_message_keeps_its_class(p12_data_and_key):
     p12_data, _ = p12_data_and_key
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     token = _make_response_token(
-        {"InvoiceResponse": {"Error": {"ErrorCode": "S100"}}},
+        {"InvoiceResponse": {"Header": _RETRY_PAYLOAD["InvoiceRequest"]["Header"],
+                             "Error": {"ErrorCode": "S100"}}},
         key,
         _build_response_signing_cert(key),
     )
@@ -748,17 +830,31 @@ def test_malformed_token_without_verification_is_a_connection_error(p12_data_and
     assert exc.value.code == "INVALID_RESPONSE"
 
 
+def test_retry_rejects_signed_response_to_previous_attempt(p12_data_and_key):
+    p12_data, key = p12_data_and_key
+    replies = []
+
+    def handler(request):
+        if not replies:
+            replies.append(_reply(request, key))
+            return httpx.Response(503)
+        return replies[0]
+
+    with _connector_with_retry(p12_data, handler, retries=2) as conn:
+        with pytest.warns(FURSResponseChainNotVerifiedWarning):
+            with pytest.raises(FURSConnectionError, match="MessageID") as exc:
+                conn.post(path="v1/cash_registers/invoices", payload=_RETRY_PAYLOAD)
+    assert exc.value.code == "INVALID_RESPONSE"
+
+
 def test_retry_recovers_after_s100(p12_data_and_key):
     """S100 is the canonical retryable FURS error (sec. 4)."""
     p12_data, _ = p12_data_and_key
     calls = {"n": 0}
-    bad = _s100_response_token()
-    good = _ok_response_token()
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls["n"] += 1
-        token = bad if calls["n"] == 1 else good
-        return httpx.Response(200, json={"token": token})
+        return _reply(request, p12_data_and_key[1], "S100" if calls["n"] == 1 else None)
 
     conn = _connector_with_retry(p12_data, handler, retries=2)
     try:
@@ -770,18 +866,17 @@ def test_retry_recovers_after_s100(p12_data_and_key):
     finally:
         conn.close()
     assert calls["n"] == 2
-    assert decoded["InvoiceResponse"]["UniqueInvoiceID"] == "EOR-OK"
+    assert decoded["InvoiceResponse"]["UniqueInvoiceID"] == _EOR
 
 
 def test_retry_does_not_retry_s001(p12_data_and_key):
     """Schema errors are deterministic: a retry would just repeat the failure."""
     p12_data, _ = p12_data_and_key
     calls = {"n": 0}
-    bad = _s001_response_token()
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls["n"] += 1
-        return httpx.Response(200, json={"token": bad})
+        return _reply(request, p12_data_and_key[1], "S001")
 
     conn = _connector_with_retry(p12_data, handler, retries=5)
     try:
@@ -797,13 +892,12 @@ def test_retry_does_not_retry_s001(p12_data_and_key):
 def test_retry_recovers_after_5xx(p12_data_and_key):
     p12_data, _ = p12_data_and_key
     calls = {"n": 0}
-    good = _ok_response_token()
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls["n"] += 1
         if calls["n"] == 1:
             return httpx.Response(503, text="busy")
-        return httpx.Response(200, json={"token": good})
+        return _reply(request, p12_data_and_key[1])
 
     conn = _connector_with_retry(p12_data, handler, retries=2)
     try:
@@ -815,7 +909,7 @@ def test_retry_recovers_after_5xx(p12_data_and_key):
     finally:
         conn.close()
     assert calls["n"] == 2
-    assert decoded["InvoiceResponse"]["UniqueInvoiceID"] == "EOR-OK"
+    assert decoded["InvoiceResponse"]["UniqueInvoiceID"] == _EOR
 
 
 def test_retry_does_not_retry_4xx(p12_data_and_key):
@@ -840,13 +934,12 @@ def test_retry_does_not_retry_4xx(p12_data_and_key):
 def test_retry_recovers_after_request_error(p12_data_and_key):
     p12_data, _ = p12_data_and_key
     calls = {"n": 0}
-    good = _ok_response_token()
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls["n"] += 1
         if calls["n"] == 1:
             raise httpx.ConnectError("connection refused", request=request)
-        return httpx.Response(200, json={"token": good})
+        return _reply(request, p12_data_and_key[1])
 
     conn = _connector_with_retry(p12_data, handler, retries=2)
     try:
@@ -858,12 +951,11 @@ def test_retry_recovers_after_request_error(p12_data_and_key):
     finally:
         conn.close()
     assert calls["n"] == 2
-    assert decoded["InvoiceResponse"]["UniqueInvoiceID"] == "EOR-OK"
+    assert decoded["InvoiceResponse"]["UniqueInvoiceID"] == _EOR
 
 
 def test_retry_429_and_408_are_retryable(p12_data_and_key):
     p12_data, _ = p12_data_and_key
-    good = _ok_response_token()
     for transient_status in (408, 429):
         calls = {"n": 0}
 
@@ -871,7 +963,7 @@ def test_retry_429_and_408_are_retryable(p12_data_and_key):
             calls["n"] += 1
             if calls["n"] == 1:
                 return httpx.Response(status, text="slow down")
-            return httpx.Response(200, json={"token": good})
+            return _reply(request, p12_data_and_key[1])
 
         conn = _connector_with_retry(p12_data, handler, retries=1)
         try:
@@ -887,11 +979,10 @@ def test_retry_exhaustion_raises_last_error(p12_data_and_key):
     """After all retries are spent, the most recent transient error surfaces."""
     p12_data, _ = p12_data_and_key
     calls = {"n": 0}
-    bad = _s100_response_token()
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls["n"] += 1
-        return httpx.Response(200, json={"token": bad})
+        return _reply(request, p12_data_and_key[1], "S100")
 
     conn = _connector_with_retry(p12_data, handler, retries=2)
     try:

@@ -21,7 +21,6 @@ from .models import (
     BPIdentifier,
     BusinessPremise,
     FlatRateCompensation,
-    FURSOperatorMissingWarning,
     Geolocation,
     Header,
     Invoice,
@@ -60,7 +59,6 @@ __all__ = [
     # Endpoints / warnings
     "FURS_PRODUCTION_ENDPOINT",
     "FURS_TEST_ENDPOINT",
-    "FURSOperatorMissingWarning",
     "FURSResponseChainNotVerifiedWarning",
     "FURSTLSVerificationDisabledWarning",
     # Models

@@ -65,13 +65,7 @@ import httpx
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
-from .exceptions import (
-    FURSBatchError,
-    FURSConnectionError,
-    FURSResponseError,
-    FURSServerError,
-    from_error_block,
-)
+from .exceptions import FURSConnectionError
 from .models import (
     BusinessPremise,
     Identifier,
@@ -86,6 +80,7 @@ from .models import (
     wrap_invoice_batch,
     wrap_sales_book_invoice,
 )
+from .responses import collect_record_replies, is_uuid
 from .transport import Connector, VerifyMode
 from .zoi import calculate_zoi as _calculate_zoi
 from .zoi import prepare_printable as _prepare_printable
@@ -109,7 +104,7 @@ class FURSClient:
         production: bool,
         request_timeout: float = 10.0,
         verify_tls: bool | str | os.PathLike[str] = True,
-        verify_furs_response: VerifyMode = "x5c-untrusted",
+        verify_furs_response: VerifyMode = "x5c",
         furs_response_public_key: bytes | str | None = None,
         proxy: str | None = None,
         transport: httpx.BaseTransport | None = None,
@@ -207,13 +202,13 @@ class FURSClient:
 
     @staticmethod
     def _extract_eor(decoded: dict[str, Any]) -> str:
-        try:
-            return decoded["InvoiceResponse"]["UniqueInvoiceID"]
-        except (KeyError, TypeError) as exc:
+        eor = decoded["InvoiceResponse"].get("UniqueInvoiceID")
+        if not is_uuid(eor):
             raise FURSConnectionError(
-                "FURS invoice reply carries neither an Error nor a UniqueInvoiceID",
+                "FURS invoice reply lacks a valid UniqueInvoiceID (UUID)",
                 code="INVALID_RESPONSE",
-            ) from exc
+            )
+        return eor
 
     def submit_invoice(self, invoice: Invoice) -> str:
         """POST a single invoice and return the FURS-issued EOR (UniqueInvoiceID)."""
@@ -280,25 +275,20 @@ class FURSClient:
         Returns a dict mapping ``RecordNumber`` to its reply
         (``{ProtectedID, UniqueInvoiceID}``).
 
-        Raises :class:`FURSBatchError` when one or more records have an
-        ``Error`` block or lack a ``UniqueInvoiceID``. The batch-wide
-        ``Error`` envelope is converted to the appropriate
-        :class:`FURSResponseError` subclass by the transport layer. Raises
-        :class:`FURSConnectionError` if the reply has an unexpected shape.
+        Each submitted record must have exactly one reply with its ZOI
+        and a valid EOR. Missing, invalid, duplicate or unexpected replies
+        raise :class:`FURSBatchError`, preserving unambiguous successes.
+        The schema specifies only a batch-wide ``Error`` (raised as a
+        :class:`FURSResponseError`); a per-record ``Error`` is defensively
+        treated as a failed record. A malformed response envelope or
+        missing reply array raises :class:`FURSConnectionError`.
         """
-        decoded = self._connector.post(
-            path=PATH_INVOICE_BATCH, payload=wrap_invoice_batch(invoices)
+        payload = wrap_invoice_batch(invoices)
+        decoded = self._connector.post(path=PATH_INVOICE_BATCH, payload=payload)
+        return collect_record_replies(
+            decoded["InvoiceListResponse"].get("InvoiceListReply"),
+            payload["InvoiceListRequest"]["InvoiceList"]["RecordInfo"],
         )
-        try:
-            return self._collect_record_replies(
-                decoded["InvoiceListResponse"]["InvoiceListReply"]["RecordReply"]
-            )
-        except (KeyError, TypeError) as exc:
-            raise FURSConnectionError(
-                "FURS invoice batch reply is missing the expected "
-                "InvoiceListReply / RecordReply structure",
-                code="INVALID_RESPONSE",
-            ) from exc
 
     def submit_business_premise_batch(
         self, premises: list[BusinessPremise]
@@ -319,43 +309,4 @@ class FURSClient:
             path=PATH_BUSINESS_PREMISE_BATCH,
             payload=wrap_business_premise_batch(premises),
         )
-        try:
-            return decoded["BusinessPremiseListResponse"]["Header"]
-        except (KeyError, TypeError) as exc:
-            raise FURSConnectionError(
-                "FURS business-premise batch reply is missing the expected "
-                "BusinessPremiseListResponse / Header envelope",
-                code="INVALID_RESPONSE",
-            ) from exc
-
-    @staticmethod
-    def _collect_record_replies(
-        record_replies: list[dict[str, Any]],
-    ) -> dict[int, dict[str, Any]]:
-        """Split per-record replies into successes / failures.
-
-        Returns the success dict on the all-OK path. If any record carries an
-        ``Error`` block or no EOR, raises :class:`FURSBatchError` instead — the partial
-        successes are accessible via ``exc.successes`` so callers can persist
-        completed EORs without resubmitting them.
-        """
-        successes: dict[int, dict[str, Any]] = {}
-        failures: dict[int, FURSResponseError] = {}
-        for reply in record_replies:
-            number = reply["RecordNumber"]
-            err = reply.get("Error")
-            if err:
-                failures[number] = from_error_block(err)
-            elif not reply.get("UniqueInvoiceID"):
-                failures[number] = FURSServerError(
-                    "UNKNOWN",
-                    "record reply carries neither an Error nor a UniqueInvoiceID",
-                )
-            else:
-                successes[number] = {
-                    "ProtectedID": reply.get("ProtectedID"),
-                    "UniqueInvoiceID": reply["UniqueInvoiceID"],
-                }
-        if failures:
-            raise FURSBatchError(record_errors=failures, successes=successes)
-        return successes
+        return decoded["BusinessPremiseListResponse"]["Header"]

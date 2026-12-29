@@ -3,12 +3,9 @@ produces an equivalent payload.
 
 Each official ``specs/examples/*.txt`` file contains a JWS token. We decode
 it, build the same logical request via the pydantic models, and compare the
-resulting JSON dicts. This is the strongest skladnost test: if it passes,
-our wire format is byte-equivalent to FURS' own examples (modulo Header
-fields which are always per-message).
-
-Also runs full JSON Schema validation against
-``specs/schemas/FiscalVerificationSchema.json`` on the library output.
+resulting JSON dicts except for generated headers and the two explicitly
+asserted batch discrepancies. Validate emitted requests against the official
+schemas and the field-specific date formats in the v3.3 PDF.
 """
 
 from __future__ import annotations
@@ -45,6 +42,7 @@ from furs_fiscal import (
     wrap_business_premise,
     wrap_business_premise_batch,
     wrap_invoice,
+    wrap_invoice_batch,
     wrap_sales_book_invoice,
 )
 from furs_fiscal.models import LJUBLJANA
@@ -121,10 +119,53 @@ def _decimal_aware_validator(schema):
     return Validator(schema)
 
 
+# Both schemas annotate *all* these fields as "date-time", even IssueDate
+# and ValidityDate. The PDF uses local wall time to seconds or a calendar
+# date, neither of which should be checked as an RFC 3339 timestamp.
+_LOCAL_TIMES = {"DateTime", "IssueDateTime", "ReferenceInvoiceIssueDateTime"}
+_DATES = {"ValidityDate", "IssueDate", "ReferenceSalesBookIssueDate"}
+
+
+def _validate_wire_dates(node) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _validate_wire_dates(item)
+    elif isinstance(node, dict):
+        for field, value in node.items():
+            if field in _LOCAL_TIMES:
+                parsed = datetime.fromisoformat(value)
+                if parsed.tzinfo is not None or parsed.isoformat(timespec="seconds") != value:
+                    raise ValueError(f"{field} requires YYYY-MM-DDTHH:MM:SS")
+            elif field in _DATES:
+                if date.fromisoformat(value).isoformat() != value:
+                    raise ValueError(f"{field} requires YYYY-MM-DD")
+            else:
+                _validate_wire_dates(value)
+
+
 def _validate_against_schema(payload: dict, schema_path: Path = SCHEMA_PATH) -> None:
     schema = json.loads(schema_path.read_text(), parse_float=Decimal)
     jsonschema.Draft4Validator.check_schema(_decimals_to_float(schema))
     _decimal_aware_validator(schema).validate(_floats_to_decimal(payload))
+    _validate_wire_dates(payload)
+
+
+@pytest.mark.parametrize("field", sorted(_LOCAL_TIMES))
+@pytest.mark.parametrize("value", [
+    "2024-02-29", "2024-02-29 12:00:00", "2024-02-29T12:00",
+    "2024-02-29T12:00:00Z", "2024-02-29T12:00:00+01:00",
+    "2024-02-29T12:00:00.000", "2024-02-30T12:00:00",
+])
+def test_reject_invalid_local_time(field, value):
+    with pytest.raises(ValueError):
+        _validate_wire_dates({"RecordInfo": [{field: value}]})
+
+
+@pytest.mark.parametrize("field", sorted(_DATES))
+@pytest.mark.parametrize("value", ["2025-02-29", "20240229", "2024-02-29T00:00:00"])
+def test_reject_invalid_calendar_date(field, value):
+    with pytest.raises(ValueError):
+        _validate_wire_dates({"RecordInfo": [{field: value}]})
 
 
 # ---------------------------------------------------------------------------
@@ -359,25 +400,35 @@ def test_replay_official_business_premise_batch_example():
     )
     actual = wrap_business_premise_batch([bp1, bp2])
 
-    # Strip the batch envelope's header and per-record validity date string —
-    # the official sample uses "2025-07-07T08:55:52" (date-time) for ValidityDate
-    # while we emit "2025-07-07" (date-only). Both are accepted by FURS per
-    # spec text P_6.0; canonicalise both sides to date for the comparison.
-    def _canonicalise(env):
-        bpr = env["BusinessPremiseListRequest"]
-        records = bpr["BusinessPremiseList"]["RecordInfo"]
-        out_records = []
-        for r in records:
-            bp = dict(r["BusinessPremise"])
-            vd = bp.get("ValidityDate", "")
-            bp["ValidityDate"] = vd[:10]  # take only YYYY-MM-DD portion
-            out_records.append({"RecordNumber": r["RecordNumber"], "BusinessPremise": bp})
-        return {
-            "BusinessPremiseListRequest": {
-                "BusinessPremiseList": {"RecordInfo": out_records}
-            }
-        }
+    # BBP_2 includes a time, contrary to P_6.0. Assert the exact difference
+    # for both records; never truncate the library's output for comparison.
+    records = expected["BusinessPremiseListRequest"]["BusinessPremiseList"]["RecordInfo"]
+    assert [r["BusinessPremise"]["ValidityDate"] for r in records] == [
+        "2025-07-07T08:55:52",
+        "2025-07-07T08:55:52",
+    ]
+    for record in records:
+        record["BusinessPremise"]["ValidityDate"] = "2025-07-07"
+    assert _strip_header(actual) == _strip_header(expected)
+    _validate_against_schema(actual, schema_path=SCHEMA_BATCH_PATH)
 
-    assert _canonicalise(actual) == _canonicalise(expected)
-    # Schema validation against the batch schema.
+
+def test_replay_official_invoice_batch_example():
+    expected = _decode_official_token(EXAMPLES / "RACUN2BatchJson.txt")
+    records = expected["InvoiceListRequest"]["InvoiceList"]["RecordInfo"]
+    # The sample counts backwards after the first invoice and repeats 494.
+    # Preserve all 495 invoices in order, including the duplicate. The wrapper
+    # generates distinct sequential record numbers for response correlation.
+    assert [r["RecordNumber"] for r in records] == [1, *range(494, 1, -1), 494]
+    invoices = []
+    for number, record in enumerate(records, start=1):
+        data = _floats_to_decimal(record["Invoice"])
+        data["IssueDateTime"] = datetime.fromisoformat(data["IssueDateTime"]).replace(
+            tzinfo=LJUBLJANA
+        )
+        invoices.append(Invoice.model_validate(data))
+        record["RecordNumber"] = number
+
+    actual = wrap_invoice_batch(invoices)
+    assert _strip_header(actual) == _strip_header(expected)
     _validate_against_schema(actual, schema_path=SCHEMA_BATCH_PATH)

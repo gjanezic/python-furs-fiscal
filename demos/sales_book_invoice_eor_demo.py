@@ -7,9 +7,9 @@
 
 Per spec sec. 3.1 (R_4.x): the sales-book invoice has no
 ``OperatorTaxNumber`` field. ``IssueDate`` is a date (no time
-component) and the schema does not allow ``NumberingStructure``,
-``ProtectedID``, or ``ReferenceInvoice`` either — those are
-electronic-device-only.
+component). ``NumberingStructure`` and ``ProtectedID`` are electronic-
+device-only, but a sales-book invoice may include ``ReferenceInvoice``
+when correcting an electronic-device invoice.
 
 Run::
 
@@ -19,7 +19,7 @@ Run::
 from __future__ import annotations
 
 import sys
-from datetime import date
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -34,6 +34,7 @@ from furs_fiscal import (
     TaxesPerSeller,
     VATAmount,
 )
+from furs_fiscal.models import LJUBLJANA
 
 P12_CERT_PATH = Path(__file__).parent / "demo_podjetje.p12"
 P12_CERT_PASS = "Geslo123#"
@@ -67,17 +68,18 @@ def main() -> int:
             ]
         )
 
+        amount = Decimal("77.21")
         invoice = SalesBookInvoice(
             tax_number=TAX_NUMBER,
-            issue_date=date.today(),
+            issue_date=datetime.now(LJUBLJANA).date(),
             sales_book_identifier=SalesBookIdentifier(
                 invoice_number="612",
                 set_number="03",
                 serial_number="5001-0001018",
             ),
             business_premise_id=BP_ID,
-            invoice_amount=Decimal("66.71"),
-            payment_amount=Decimal("66.71"),
+            invoice_amount=amount,
+            payment_amount=amount,
             taxes_per_seller=[own_taxes],
         )
 

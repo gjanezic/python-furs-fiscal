@@ -18,7 +18,7 @@ Run::
 from __future__ import annotations
 
 import sys
-from datetime import date, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -34,6 +34,7 @@ from furs_fiscal import (
     RealEstateBP,
     SoftwareSupplier,
 )
+from furs_fiscal.models import LJUBLJANA
 
 P12_CERT_PATH = Path(__file__).parent / "demo_podjetje.p12"
 P12_CERT_PASS = "Geslo123#"
@@ -63,7 +64,7 @@ def register_immovable(client: FURSClient) -> None:
                 ),
             )
         ),
-        validity_date=date.today() - timedelta(days=360),
+        validity_date=datetime.now(LJUBLJANA).date() - timedelta(days=360),
         software_supplier=[
             SoftwareSupplier(tax_number=SOFTWARE_SUPPLIER_TAX_NUMBER)
         ],
@@ -85,7 +86,7 @@ def register_movable(client: FURSClient) -> None:
         tax_number=TAX_NUMBER,
         business_premise_id="MOB1",
         bp_identifier=BPIdentifier(premise_type="A"),
-        validity_date=date.today() - timedelta(days=60),
+        validity_date=datetime.now(LJUBLJANA).date() - timedelta(days=60),
         software_supplier=[
             SoftwareSupplier(tax_number=SOFTWARE_SUPPLIER_TAX_NUMBER)
         ],

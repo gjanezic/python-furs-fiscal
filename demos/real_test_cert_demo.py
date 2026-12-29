@@ -1,4 +1,4 @@
-"""End-to-end demo against the FURS test endpoint, fully MITM-resistant.
+"""End-to-end demo against the FURS test endpoint by default.
 
 This is the 2.0-API replacement for the legacy 1.x demos in this directory.
 It uses three pieces of FURS-published material in ``specs/test_certs/``:
@@ -14,7 +14,8 @@ It uses three pieces of FURS-published material in ``specs/test_certs/``:
   1. register a movable business premise (type ``A``) on the FURS test
      server, then
   2. submit a single invoice for that premise and print the EOR, then
-  3. print the printable QR / Code-128 payload that goes on the receipt.
+  3. print the 60-digit QR/PDF417 data. Code 128 requires splitting this
+     into 2–6 separately prefixed barcodes (spec sec. 11).
 
 The demo defaults to the strongest mode the library supports: TLS
 verification pinned against the SIGOV-CA chain, and FURS response
@@ -32,10 +33,8 @@ Run::
 
 Environment switches::
 
-    # Switch to the production endpoint with the production cert+pubkey.
-    FURS_PRODUCTION=1
-    # Required in production mode (test mode defaults to TESTNO PODJETJE 1211).
-    FURS_TAX_NUMBER=12345678
+    # Test mode defaults to TESTNO PODJETJE 1211.
+    FURS_TAX_NUMBER=10492682
     # Override the client cert / password.
     FURS_CLIENT_P12=/path/to/cert.p12
     FURS_CLIENT_P12_PASSWORD=...
@@ -43,12 +42,19 @@ Environment switches::
     FURS_CA_BUNDLE=/path/to/sigov.pem
     # Override the response-signing pubkey (default: DavPotRacTEST.cer / DavPotRac_2025.cer).
     FURS_RESPONSE_PUBKEY=/path/to/DavPotRac.cer
-    # Last-resort: drop server TLS verification AND fall back to x5c-untrusted
+    # Test only: drop server TLS verification AND fall back to x5c-untrusted
     # response verification. Demo prints a warning when this is on.
     FURS_INSECURE=1
 
-The legacy ``FURS_TEST_P12`` / ``FURS_TEST_P12_PASSWORD`` / ``FURS_TEST_CA_BUNDLE``
-names are still accepted as aliases for one release.
+Only ``1`` enables a switch; ``0``, ``false`` and unset disable it.
+Legacy ``FURS_TEST_*`` overrides apply only in test mode.
+
+WARNING: ``FURS_PRODUCTION=1`` and ``FURS_CONFIRM_PRODUCTION=1`` together
+register REALBP1 and submit a real fiscal invoice for EUR 19.15 using
+synthetic data. Never use production for testing. Review and adapt the
+premise, operator, supplier and sale before enabling it. Set FURS_CLIENT_P12,
+FURS_CLIENT_P12_PASSWORD, FURS_TAX_NUMBER and FURS_INVOICE_NUMBER (the
+actual next number for REALBP1-B1) explicitly. Do not blindly rerun.
 
 See ``specs/test_certs/README.md`` for cert provenance and license.
 """
@@ -57,10 +63,10 @@ from __future__ import annotations
 
 import os
 import sys
-import warnings
-from datetime import date, datetime, timezone
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from secrets import token_hex
 
 # Allow ``python demos/real_test_cert_demo.py`` from the project root without
 # an editable install. ``python -m demos.real_test_cert_demo`` works too.
@@ -72,7 +78,6 @@ from furs_fiscal import (
     BPIdentifier,
     BusinessPremise,
     FURSClient,
-    FURSResponseChainNotVerifiedWarning,
     Invoice,
     InvoiceIdentifier,
     SoftwareSupplier,
@@ -80,6 +85,7 @@ from furs_fiscal import (
     VATAmount,
     load_response_public_key,
 )
+from furs_fiscal.models import LJUBLJANA
 
 # ---------------------------------------------------------------------------
 # Defaults (test environment is the demo's primary target)
@@ -96,11 +102,6 @@ TEST_DEFAULTS = {
 
 PROD_DEFAULTS = {
     "endpoint": "https://blagajne.fu.gov.si:9003",
-    # No production client p12 ships with the library — the user supplies
-    # their own via FURS_TEST_P12 / FURS_TEST_P12_PASSWORD.
-    "client_p12": None,
-    "client_password": None,
-    "tax_number": None,
     "ca_bundle": _REPO_ROOT / "specs" / "prod_certs" / "sigov-ca-bundle.pem",
     "response_pubkey_cer": _REPO_ROOT / "specs" / "prod_certs" / "DavPotRac_2025.cer",
 }
@@ -122,65 +123,92 @@ def _env(*names: str) -> str | None:
     return None
 
 
+def _flag(name: str) -> bool:
+    value = os.environ.get(name, "0")
+    if value == "1":
+        return True
+    if value.lower() in ("0", "false"):
+        return False
+    raise SystemExit(f"{name} must be 1, 0 or false.")
+
+
+def _required(name: str) -> str:
+    value = os.environ.get(name)
+    if not value or not value.strip():
+        raise SystemExit(f"FURS_PRODUCTION=1 requires {name}.")
+    return value
+
+
 def _resolve_environment() -> dict:
-    production = bool(os.environ.get("FURS_PRODUCTION"))
-    base = PROD_DEFAULTS if production else TEST_DEFAULTS
-    insecure = bool(os.environ.get("FURS_INSECURE"))
-
-    p12_path_env = _env("FURS_CLIENT_P12", "FURS_TEST_P12")
-    p12_path = Path(p12_path_env) if p12_path_env else base["client_p12"]
-    p12_password = (
-        _env("FURS_CLIENT_P12_PASSWORD", "FURS_TEST_P12_PASSWORD")
-        or base["client_password"]
-    )
-
-    ca_bundle_env = _env("FURS_CA_BUNDLE", "FURS_TEST_CA_BUNDLE")
-    ca_bundle = Path(ca_bundle_env) if ca_bundle_env else base["ca_bundle"]
-
-    response_pubkey_env = os.environ.get("FURS_RESPONSE_PUBKEY")
-    response_pubkey_path = (
-        Path(response_pubkey_env) if response_pubkey_env else base["response_pubkey_cer"]
-    )
-
-    tax_number_env = os.environ.get("FURS_TAX_NUMBER")
-    tax_number = (
-        int(tax_number_env) if tax_number_env else base["tax_number"]
-    )
-
-    if production and not p12_path:
-        raise SystemExit(
-            "FURS_PRODUCTION=1 requires FURS_CLIENT_P12 and "
-            "FURS_CLIENT_P12_PASSWORD (no production client cert ships "
-            "with this repo)."
+    production = _flag("FURS_PRODUCTION")
+    insecure = _flag("FURS_INSECURE")
+    confirmed = _flag("FURS_CONFIRM_PRODUCTION")
+    if production:
+        if insecure:
+            raise SystemExit("FURS_INSECURE=1 is forbidden in production.")
+        print(
+            "WARNING: PRODUCTION will register REALBP1 and submit a real EUR 19.15 "
+            "fiscal invoice on device B1 with synthetic data. Never use this for "
+            "testing. Review and adapt all values first.",
+            file=sys.stderr,
         )
-    if production and not tax_number:
-        raise SystemExit(
-            "FURS_PRODUCTION=1 requires FURS_TAX_NUMBER (the VAT number "
-            "embedded in your production client cert)."
+        if not confirmed:
+            raise SystemExit("Production requires FURS_CONFIRM_PRODUCTION=1.")
+        base = PROD_DEFAULTS
+        p12_path = Path(_required("FURS_CLIENT_P12"))
+        p12_password = _required("FURS_CLIENT_P12_PASSWORD")
+        tax_number_text = _required("FURS_TAX_NUMBER")
+        invoice_number = _required("FURS_INVOICE_NUMBER")
+        device_id = DEVICE_ID
+        ca_bundle_env = _env("FURS_CA_BUNDLE")
+    else:
+        base = TEST_DEFAULTS
+        p12_path = Path(_env("FURS_CLIENT_P12", "FURS_TEST_P12") or base["client_p12"])
+        p12_password = (
+            _env("FURS_CLIENT_P12_PASSWORD", "FURS_TEST_P12_PASSWORD")
+            or base["client_password"]
         )
-    if not p12_path or not Path(p12_path).exists():
-        raise SystemExit(
-            f"PKCS#12 file not found at {p12_path}. Set FURS_CLIENT_P12 "
-            "to override."
+        tax_number_text = _env("FURS_TAX_NUMBER") or str(base["tax_number"])
+        # Numbering B starts a new sequence for each simulated test device.
+        device_id = "T" + token_hex(8)
+        invoice_number = "1"
+        ca_bundle_env = _env("FURS_CA_BUNDLE", "FURS_TEST_CA_BUNDLE")
+
+    if not (len(tax_number_text) == 8 and tax_number_text.isascii()
+            and tax_number_text.isdigit() and not tax_number_text.startswith("0")):
+        raise SystemExit("FURS_TAX_NUMBER must be an eight-digit tax number.")
+    tax_number = int(tax_number_text)
+    # Validate before registering anything, not after the first network call.
+    try:
+        identifier = InvoiceIdentifier(
+            business_premise_id=BP_ID,
+            electronic_device_id=device_id,
+            invoice_number=invoice_number,
         )
+    except ValueError as exc:
+        raise SystemExit(f"Invalid FURS_INVOICE_NUMBER: {exc}") from exc
+
+    ca_bundle = Path(ca_bundle_env or base["ca_bundle"])
+    response_pubkey_path = Path(_env("FURS_RESPONSE_PUBKEY") or base["response_pubkey_cer"])
+    if not p12_path.is_file():
+        raise SystemExit(f"PKCS#12 file not found at {p12_path}. Set FURS_CLIENT_P12.")
     if not insecure:
         missing = [
             str(p)
             for p in (ca_bundle, response_pubkey_path)
-            if not p.exists()
+            if not p.is_file()
         ]
         if missing:
             raise SystemExit(
                 "FURS-published trust material missing: "
-                f"{', '.join(missing)}. Re-fetch from edavki.durs.si or "
-                "pass FURS_INSECURE=1 to fall back to x5c-untrusted + "
-                "system TLS."
+                f"{', '.join(missing)}. Re-fetch from edavki.durs.si."
             )
 
     return {
         "production": production,
         "endpoint": base["endpoint"],
-        "p12_path": Path(p12_path),
+        "p12_path": p12_path,
+        "identifier": identifier,
         "p12_password": p12_password,
         "tax_number": tax_number,
         "ca_bundle": ca_bundle,
@@ -191,7 +219,6 @@ def _resolve_environment() -> dict:
 
 def _make_client(env: dict) -> FURSClient:
     if env["insecure"]:
-        warnings.simplefilter("ignore", FURSResponseChainNotVerifiedWarning)
         return FURSClient(
             p12_data=env["p12_path"].read_bytes(),
             p12_password=env["p12_password"],
@@ -220,7 +247,7 @@ def register_business_premise(client: FURSClient, *, tax_number: int) -> None:
         tax_number=tax_number,
         business_premise_id=BP_ID,
         bp_identifier=BPIdentifier(premise_type="A"),
-        validity_date=date.today(),
+        validity_date=datetime.now(LJUBLJANA).date(),
         software_supplier=[SoftwareSupplier(tax_number=tax_number)],
         special_notes="python-furs-fiscal real-cert demo",
     )
@@ -232,16 +259,19 @@ def register_business_premise(client: FURSClient, *, tax_number: int) -> None:
     )
 
 
-def submit_one_invoice(client: FURSClient, *, tax_number: int, invoice_number: str) -> None:
-    issued = datetime.now(tz=timezone.utc)
+def submit_one_invoice(
+    client: FURSClient, *, tax_number: int, identifier: InvoiceIdentifier
+) -> None:
+    issued = datetime.now(LJUBLJANA)
+    amount = Decimal("19.15")
 
     zoi = client.calculate_zoi(
         tax_number=tax_number,
         issued_date=issued,
-        invoice_number=invoice_number,
-        business_premise_id=BP_ID,
-        electronic_device_id=DEVICE_ID,
-        invoice_amount=Decimal("19.15"),
+        invoice_number=identifier.invoice_number,
+        business_premise_id=identifier.business_premise_id,
+        electronic_device_id=identifier.electronic_device_id,
+        invoice_amount=amount,
     )
     print(f"  ZOI: {zoi}")
 
@@ -249,13 +279,9 @@ def submit_one_invoice(client: FURSClient, *, tax_number: int, invoice_number: s
         tax_number=tax_number,
         issue_date_time=issued,
         numbering_structure="B",
-        invoice_identifier=InvoiceIdentifier(
-            business_premise_id=BP_ID,
-            electronic_device_id=DEVICE_ID,
-            invoice_number=invoice_number,
-        ),
-        invoice_amount=Decimal("19.15"),
-        payment_amount=Decimal("19.15"),
+        invoice_identifier=identifier,
+        invoice_amount=amount,
+        payment_amount=amount,
         operator_tax_number=tax_number,
         taxes_per_seller=[
             TaxesPerSeller(
@@ -275,7 +301,7 @@ def submit_one_invoice(client: FURSClient, *, tax_number: int, invoice_number: s
         tax_number=tax_number, zoi=zoi, issued_date=issued
     )
     print(f"  EOR: {eor}")
-    print(f"  printable (QR/Code-128 payload, 60 digits): {printable}")
+    print(f"  QR/PDF417 payload (60 digits): {printable}")
 
 
 def main() -> int:
@@ -283,6 +309,8 @@ def main() -> int:
 
     print(f"Endpoint:   {env['endpoint']}")
     print(f"Client p12: {env['p12_path']}")
+    identifier = env["identifier"]
+    print(f"Invoice:    {BP_ID}-{identifier.electronic_device_id}-{identifier.invoice_number}")
     if env["insecure"]:
         print("verify_tls: DISABLED (FURS_INSECURE=1)")
         print("verify_furs_response: x5c-untrusted (FURS_INSECURE=1)")
@@ -296,13 +324,7 @@ def main() -> int:
         register_business_premise(client, tax_number=env["tax_number"])
         print()
         print("[2/2] Submitting invoice...")
-        # Use full epoch seconds (10 digits, well under FURS's 20-char
-        # InvoiceNumber limit) so reruns never collide with the FURS
-        # test-server's (BP_ID, device, invoice_number) uniqueness key.
-        invoice_number = str(int(datetime.now().timestamp()))
-        submit_one_invoice(
-            client, tax_number=env["tax_number"], invoice_number=invoice_number
-        )
+        submit_one_invoice(client, tax_number=env["tax_number"], identifier=identifier)
 
     print()
     print("OK — round-trip complete against FURS.")

@@ -17,7 +17,7 @@ without parsing strings.
     │   ├── FURSSystemError            — S100 server-side processing error
     │   │                                 (typically transient, retryable)
     │   └── FURSServerError            — anything else FURS sends
-    └── FURSBatchError                 — one or more records in a batch failed
+    └── FURSBatchError                 — failed, missing or unexpected batch replies
 """
 
 from __future__ import annotations
@@ -148,12 +148,18 @@ def from_furs_error(code: str, message: str) -> FURSResponseError:
     return cls(code, message)
 
 
-def from_error_block(error: dict[str, str]) -> FURSResponseError:
+def from_error_block(error: object) -> FURSResponseError:
     """Build the exception for a FURS ``Error`` element.
 
-    The schema's ``ErrorType`` marks neither ``ErrorCode`` nor
-    ``ErrorMessage`` as required, so either may be missing.
+    Both string fields are optional: even ``{}`` reports an unknown
+    failure. Other types and additional fields violate ``ErrorType``.
     """
+    if (
+        not isinstance(error, dict)
+        or not error.keys() <= {"ErrorCode", "ErrorMessage"}
+        or not all(isinstance(value, str) for value in error.values())
+    ):
+        raise FURSConnectionError("Malformed FURS Error block", code="INVALID_RESPONSE")
     return from_furs_error(
         error.get("ErrorCode") or "UNKNOWN",
         error.get("ErrorMessage") or "FURS sent no ErrorMessage",
@@ -161,20 +167,31 @@ def from_error_block(error: dict[str, str]) -> FURSResponseError:
 
 
 class FURSBatchError(FURSError):
-    """One or more records in a batch submission failed.
+    """A batch reply contains failed, missing, duplicate or unexpected records.
 
-    ``record_errors`` maps the per-record ``RecordNumber`` to its
-    :class:`FURSResponseError`. The successful records are still available
-    in ``successes`` (mapping ``RecordNumber`` to the per-record reply
-    dictionary, which contains ``ProtectedID`` and ``UniqueInvoiceID``).
+    ``record_errors`` maps each failed or ambiguous submitted ``RecordNumber``
+    to a :class:`FURSResponseError`. ``successes`` maps the remaining numbers
+    to their verified ``ProtectedID`` and ``UniqueInvoiceID``. Persist those
+    EORs without resubmitting the corresponding invoices.
+
+    ``unmatched_replies`` counts replies without a valid submitted record
+    number. Even if every submitted record succeeded, extra replies raise
+    this exception with an empty ``record_errors`` and a nonzero count.
     """
 
     def __init__(
         self,
         record_errors: dict[int, FURSResponseError],
         successes: dict[int, dict] | None = None,
+        *,
+        unmatched_replies: int = 0,
     ) -> None:
         self.record_errors = record_errors
-        self.successes = successes or {}
-        failed = ", ".join(str(n) for n in sorted(record_errors))
-        super().__init__(f"{len(record_errors)} record(s) failed: {failed}")
+        self.successes = successes if successes is not None else {}
+        self.unmatched_replies = unmatched_replies
+        message = f"{len(record_errors)} record(s) failed"
+        if record_errors:
+            message += ": " + ", ".join(str(n) for n in sorted(record_errors))
+        if unmatched_replies:
+            message += f"; {unmatched_replies} unmatched record reply/replies"
+        super().__init__(message)

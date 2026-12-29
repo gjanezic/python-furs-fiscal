@@ -6,20 +6,20 @@ Typed, modern Python client for the **Slovenian FURS** (Finančna uprava Republi
 
 ## Features
 
-* **Pydantic-typed wire models** — payloads are constructed and validated by models that mirror `FiscalVerificationSchema*.json` exactly. Wrong field names, missing required fields, out-of-range values, or malformed identifiers are rejected before any HTTP traffic.
-* **Decimal-only money** — `float` is rejected to eliminate silent IEEE-754 precision loss. Amounts that cannot round-trip through `float64` (i.e. close to the schema's ±100 trillion limit) are also rejected so the on-the-wire payload always matches the ZOI input.
+* **Validated requests and replies** — models enforce the published JSON structure and the field rules below. Signed replies must contain the expected envelope and a dated header matching the current request's `MessageID`. An invoice succeeds only with a UUID-shaped EOR.
+* **Exact monetary amounts** — use `Decimal`, `int` or decimal strings, never `float`. The full open interval (−10¹⁴, 10¹⁴) is supported at cent precision, including `99999999999999.99`. Amounts are JSON numbers, not quoted strings.
 * **Timezone-aware datetimes everywhere** — naive datetimes are rejected. All datetimes are auto-converted to `Europe/Ljubljana` before formatting per FURS spec.
 * **Minimised on-disk key exposure** — PEMs are written to `mkstemp` (mode `0600`) only for the duration of `ssl.SSLContext.load_cert_chain`, then immediately unlinked. After that brief window the key material lives only in the SSLContext for the connector's lifetime. (Fully memory-only mTLS is not possible with stdlib `ssl`, which requires file paths.)
-* **Secure-by-default** — `verify_tls=True` (pinned to the bundled SIGOV-CA chain) and `verify_furs_response='x5c-untrusted'` are the defaults. The strongest mode (`verify_furs_response=True` with a pinned public key) is one parameter away.
+* **Authenticated by default** — `verify_tls=True` trusts the bundled SIGOV-CA chain. `verify_furs_response='x5c'` authenticates the response signing certificate against the pinned intermediate and the expected FURS identity for the selected environment.
 * **Granular exception hierarchy** — `FURSSchemaError` (S001/S002), `FURSSignatureError` (S003), `FURSCertificateError` (S004/S005/S007/S008 — unknown / tax-number mismatch / revoked / expired), `FURSBusinessPremiseError` (S006), `FURSSystemError` (S100, carries `is_retryable=True`), `FURSServerError` (catch-all for unmodelled codes), `FURSBatchError` (with per-record `record_errors` and `successes`), `FURSConnectionError`, `FURSValidationError`. Catch what you can act on.
 * **Built-in retry on transient failures** — pass `retries=N` (and optional `retry_backoff=0.5`) to `FURSClient` to auto-retry only the failures that justify it: `httpx.RequestError`, HTTP 5xx / 408 / 429, and `FURSSystemError` (S100). Schema, signature, certificate, and 4xx errors are never retried — they're deterministic. Default is `retries=0`.
-* **Replay-tested against the official FURS samples** — `tests/test_replay.py` decodes every signed example in `specs/examples/`, builds the same payload via the library, and asserts byte equivalence (modulo the per-message Header) plus JSON Schema validation.
+* **Replay-tested** — the six signed FURS request examples are decoded and compared structurally, with explicit checks for per-message values and known differences in the published batch samples. These are not byte-for-byte signature comparisons.
 
 ## Installation
 
     pip install furs_fiscal
 
-Requires Python 3.10+. Dependencies: `cryptography`, `PyJWT`, `httpx`, `pydantic`. (`jsonschema` and `hypothesis` are dev-only.)
+Requires Python 3.10+, `cryptography>=42`, `PyJWT>=2.8`, `httpx>=0.26`, `pydantic>=2.6` and `simplejson>=3.19`. (`jsonschema`, `hypothesis` and `pytest` are dev-only.)
 
 ## Quick Start
 
@@ -41,7 +41,7 @@ with FURSClient(
     p12_password="cert-password",
     production=False,                  # use the FURS test endpoint
     verify_tls=True,                    # bundled SIGOV-CA / SI-TRUST Root chain
-    verify_furs_response="x5c-untrusted",
+    verify_furs_response="x5c",
 ) as client:
 
     issued = datetime.now(tz=timezone.utc)
@@ -86,19 +86,30 @@ with FURSClient(
     )
 ```
 
-Every `Invoice` should identify its operator (spec R_3.10 / R_3.11): `operator_tax_number`, or `foreign_operator=True` if the person has no Slovene tax number. For self-service devices use the taxpayer's own number. The JSON schema does not enforce this, so the library emits `FURSOperatorMissingWarning` instead of rejecting the invoice.
+Every `Invoice` must identify its operator (R_3.10 / R_3.11): `operator_tax_number`, or `foreign_operator=True` if the person has no Slovene tax number. For self-service devices use the taxpayer's own number. Supplying neither or both is a validation error.
+
+### Field rules and differences between FURS sources
+
+The [v3.3 tables](https://www.datoteke.fu.gov.si/dpr/files/TehnicnaDokumentacijaVer3.3.pdf) and the [single](https://www.datoteke.fu.gov.si/dpr/files/wsdl_v1/FiscalVerificationSchema.json) and [batch](https://www.datoteke.fu.gov.si/dpr/files/wsdl_v1/FiscalVerificationSchemaBatch.json) JSON schemas differ in several places:
+
+* Request timestamps are Ljubljana wall time `YYYY-MM-DDTHH:MM:SS`. `ValidityDate`, `IssueDate` and `ReferenceSalesBookIssueDate` use `YYYY-MM-DD` (P_6.0, R_4.2, R_3.19, R_4.15). The schemas label these `date-time`; a generic strict RFC 3339 validator is not appropriate. The published `BBP_2` example includes a time on `ValidityDate`; the client deliberately follows P_6.0.
+* `City` (post office) has a 40-character limit for both real estate and vending machines (P_5.125 / P_5.325), not the schema's 100. Provide at least one software supplier. `name_foreign` must include its name **and address**.
+* A sales-book `invoice_number` is text of length 1–20, including leading zeroes or `DB-12`, also in references. Electronic numbers must be 1–20 digits without leading zeroes. A correction must reference the original document, including its issue date or timestamp as required by JSON. A document cannot reference itself.
+* The caller must supply facts that cannot be inferred from the payload: tax breakdown by seller, refunds, customer VAT number when printed, the original references for corrections, and whether the receipt was issued offline. Use `seller_tax_number` only for sales on another person's behalf. Validate the premises, numbering sequence and totals against your own records.
 
 ## Registering Business Premises
 
 ### Immovable premise (with property ID + address)
 
 ```python
-from datetime import date
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from furs_fiscal import (
     Address, BPIdentifier, BusinessPremise, PropertyID, RealEstateBP,
     SoftwareSupplier,
 )
 
+today = datetime.now(ZoneInfo("Europe/Ljubljana")).date()
 bp = BusinessPremise(
     tax_number=10039856,
     business_premise_id="BP1",
@@ -119,7 +130,7 @@ bp = BusinessPremise(
             ),
         )
     ),
-    validity_date=date.today(),
+    validity_date=today,
     software_supplier=[SoftwareSupplier(tax_number=24564444)],
     special_notes="Glavna trgovina",
 )
@@ -133,13 +144,15 @@ bp = BusinessPremise(
     tax_number=10039856,
     business_premise_id="MOB1",
     bp_identifier=BPIdentifier(premise_type="A"),
-    validity_date=date.today(),
+    validity_date=today,
     software_supplier=[SoftwareSupplier(tax_number=24564444)],
 )
 client.submit_business_premise(bp)
 ```
 
 ### Vending machine (type D/E/F, address OR geolocation)
+
+Use the actual address or the nearest available address first (P_5.32). The JSON address branch requires street, house number, community, post office and postal code even though the PDF says “if available”. If address data are unavailable, supply geolocation instead, never both.
 
 ```python
 from furs_fiscal import Geolocation, VendingMachine
@@ -156,7 +169,7 @@ bp = BusinessPremise(
             ),
         )
     ),
-    validity_date=date.today(),
+    validity_date=today,
     software_supplier=[SoftwareSupplier(tax_number=24564444)],
 )
 client.submit_business_premise(bp)
@@ -169,14 +182,14 @@ from furs_fiscal import SalesBookIdentifier, SalesBookInvoice
 
 sbi = SalesBookInvoice(
     tax_number=10039856,
-    issue_date=date.today(),
+    issue_date=today,
     sales_book_identifier=SalesBookIdentifier(
         invoice_number="612", set_number="03", serial_number="5001-0001018",
     ),
     business_premise_id="BP1",
     invoice_amount=Decimal("19.15"),
     payment_amount=Decimal("19.15"),
-    taxes_per_seller=[TaxesPerSeller(nontaxable_amount=Decimal("0.00"))],
+    taxes_per_seller=[TaxesPerSeller(nontaxable_amount=Decimal("19.15"))],
 )
 eor = client.submit_sales_book_invoice(sbi)
 ```
@@ -189,16 +202,20 @@ eor = client.submit_sales_book_invoice(sbi)
 from furs_fiscal import FURSBatchError
 
 try:
-    successes = client.submit_invoice_batch([invoice_1, invoice_2, ...])
+    successes = client.submit_invoice_batch([invoice_1, invoice_2])
     # successes: dict[int, {"ProtectedID": str, "UniqueInvoiceID": str}]
 except FURSBatchError as exc:
+    if exc.unmatched_replies:
+        log.error("%d replies cannot be assigned to any invoice", exc.unmatched_replies)
     for record_no, err in exc.record_errors.items():
         log.error("record %d failed: %s", record_no, err)
     for record_no, ok in exc.successes.items():
         mark_done(record_no, ok["UniqueInvoiceID"])  # don't resubmit these
 ```
 
-A batch must contain 2..500 records. The client raises a `FURSBatchError` whenever any record reply contains an `Error` block or lacks an EOR; successful records remain accessible on the exception so callers can persist the EORs without resubmitting.
+A batch must contain 2..500 records. Replies may arrive in any order. Each submitted record number must appear exactly once with the sent ZOI and a UUID-shaped EOR. Missing, duplicate or invalid results raise `FURSBatchError`; persist only `exc.successes` and reconcile uncertain records before resubmitting. `unmatched_replies` counts replies that cannot be assigned to a submitted number. A malformed envelope or missing reply array raises `FURSConnectionError`.
+
+The official schema defines `Error` on the **envelope**, not on `RecordReply`. The client also handles per-record errors defensively; do not assume the server guarantees partial success. An empty `Error: {}` is still an error (`UNKNOWN`). The published `RACUN2BatchJson` sample repeats a record number; the client always numbers requests sequentially from 1.
 
 `submit_business_premise_batch(premises)` returns the response `Header` (`{MessageID, DateTime}`) — premise batches have no per-record reply in the schema, they either succeed wholesale or raise `FURSResponseError`.
 
@@ -220,8 +237,8 @@ The flag corresponds to spec R_3.13. The helper does not mutate the input — it
 `ClosingTag='Z'` (P_7.0) permanently retires a `BusinessPremiseID`. After FURS accepts the closure, further invoices against that ID will return `FURSBusinessPremiseError` (S006).
 
 ```python
-# Build the same BusinessPremise you registered originally — FURS
-# requires the full record, not just the ID.
+# Supply the full record, not just the ID. Set validity_date to the
+# effective date of the submitted change (P_6.0).
 client.close_business_premise(bp)
 ```
 
@@ -249,6 +266,8 @@ client = FURSClient(
 
 Each retry is signed as a new message with its own `MessageID` and `DateTime`, as spec R_1.0 / P_1.0 require. The invoice or premise data is resent unchanged.
 
+The reply must identify that attempt (sections 3.1.5 and 3.2.4). A missing or mismatched `Header.MessageID`, malformed timestamp, wrong envelope or invalid single EOR raises `FURSConnectionError(code="INVALID_RESPONSE")`. This does **not** prove that FURS failed to receive the original submission. Reconcile the result rather than blindly issuing a replacement invoice.
+
 Retried: `httpx.RequestError` (DNS/TCP/TLS/timeout), HTTP 5xx, HTTP 408, HTTP 429, and `FURSSystemError` (S100). Not retried: schema (S001/S002), signature (S003), certificate (S004/S005/S007/S008), business-premise (S006), `FURSBatchError`, and generic 4xx — those are deterministic and a fresh attempt would just repeat the same failure.
 
 ## Security: TLS and FURS Response Verification
@@ -267,11 +286,12 @@ FURS server certificates are issued by SIGOV-CA, which public CA stores do not i
 
 | Value              | Behaviour                                                                                                                                                                                                       |
 |--------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `'x5c-untrusted'`  | (default) Verifies the response signature with the certificate embedded in the JWS `x5c` header. Validity window is checked; chain is **not**. Emits `FURSResponseChainNotVerifiedWarning`. Only signature self-consistency. |
-| `True`             | Verifies against `furs_response_public_key` (required). The constructor raises `ValueError` if no key is supplied. The only MITM-resistant mode.                                                                |
+| `'x5c'`            | Default. Verifies RS256 with the current `x5c` certificate directly issued by the bundled SIGOV-CA intermediate. Checks signing usage and the exact CN: `DavPotRacTEST` for test, `DavPotRac` for production. |
+| `True`             | Instead pin a specific `furs_response_public_key` (required, PEM). Update it on key rotation. |
+| `'x5c-untrusted'`  | Explicit testing option. Checks the signature and certificate dates but not the issuer or identity. Emits `FURSResponseChainNotVerifiedWarning`. |
 | `False`            | Skips signature verification entirely. Discouraged.                                                                                                                                                              |
 
-For real MITM protection in production, combine the default `verify_tls=True` with `verify_furs_response=True` plus the published FURS response signing public key.
+Keep TLS verification enabled. A custom TLS bundle does not replace the signing CA. The default signing policy pins the intermediate as recommended by §2; it does not fetch revocation lists. To pin an individual production key instead, use `verify_furs_response=True` with `furs_response_public_key=load_response_public_key("specs/prod_certs/DavPotRac_2025.cer")` from a trusted copy of the published certificate.
 
 ## Exception Hierarchy
 
@@ -297,6 +317,13 @@ FURSError
 `FURSSystemError`. Retry middleware can branch on that attribute without
 having to maintain its own list of error codes.
 
+### Upgrading from 2.1
+
+* The default signature mode is now `'x5c'`. Self-signed test replies are rejected. For offline fixtures supply their public key explicitly or opt into `'x5c-untrusted'`. Test replies must echo the actual request ID and use valid EORs.
+* Missing operators now fail validation instead of emitting `FURSOperatorMissingWarning`. Catch `FURSValidationError` (also a `ValueError`) when building or submitting models. The underlying Pydantic error is available through `__cause__` for model validation failures.
+* Do not edit the data used to calculate a ZOI in place. Construct the final invoice from the exact inputs used for signing and printing. Recalculate the ZOI if those inputs change **before issuance**. The client does not reconstruct or overwrite an already issued ZOI.
+* Wire dictionaries may contain `Decimal` for large amounts. Use `simplejson.dumps(payload, use_decimal=True)` if serializing these dictionaries yourself. The client handles this automatically.
+
 > **Behaviour change in 2.1**: in 2.0, only S004 raised
 > `FURSCertificateError` and S005/S007/S008 fell through to
 > `FURSServerError`. They now all raise `FURSCertificateError`, and S006
@@ -316,20 +343,21 @@ having to maintain its own list of error codes.
 ## ZOI and Printable QR/Code-128 Data
 
 ```python
+issued = datetime.now(tz=timezone.utc)
 zoi = client.calculate_zoi(
     tax_number=10039856,
-    issued_date=datetime.now(tz=timezone.utc),
+    issued_date=issued,
     invoice_number="11",
     business_premise_id="BP1",
     electronic_device_id="B1",
     invoice_amount=Decimal("19.15"),
 )
 printable = client.prepare_printable(
-    tax_number=10039856, zoi=zoi, issued_date=datetime.now(tz=timezone.utc)
+    tax_number=10039856, zoi=zoi, issued_date=issued
 )
 ```
 
-Both inputs MUST be timezone-aware. `prepare_printable` converts to `Europe/Ljubljana` per spec; `calculate_zoi` uses the same conversion so the ZOI matches the value FURS later receives in the JSON payload.
+Use **one** timezone-aware issue instant for ZOI, invoice and print data. Print the invoice number as `BP1-B1-11` (R_3.4). `prepare_printable` returns the 60 digits, including the sum of the preceding digits modulo 10. The receipt renderer must print the hexadecimal ZOI and implement §11, including dimensions, margins and error correction. For Code 128 split the data into 2, 3, 4, 5 or 6 equal chunks, prefix each by `4` (`44` for four chunks) and its one-based sequence number.
 
 ## Running Tests
 
@@ -338,15 +366,17 @@ pip install -e ".[dev]"
 pytest
 ```
 
-The suite (180 tests; 178 offline + 2 live, the live ones gated behind `FURS_LIVE_TEST=1`) covers:
+Tests run offline unless `FURS_LIVE_TEST` is exactly `1`. The two live tests contact the test service and one registers a premise. The suite covers:
 
-* **Models** — pydantic validation, IEEE-754 round-trip safety, datetime conversion, mutual-exclusion rules, batch envelope construction. Property-based tests via `hypothesis`.
+* **Models** — validation at construction and before submission, exact signed amounts, datetime conversion, mutual-exclusion rules, batch envelope construction. Property-based tests via `hypothesis`.
 * **ZOI** — determinism, validation, Europe/Ljubljana wall-time semantics.
 * **Transport** — in-memory mTLS, TLS 1.2 floor + AEAD-RSA cipher pinning (spec sec. 2 / 6.2), x5c response verification (good cert / expired cert / wrong key / missing header), pinned-key mode, error-code → exception routing for S001..S008/S100 (case-insensitive), echo round-trip, retry policy (S100 + 5xx + 408/429 + `httpx.RequestError`; deterministic errors and 4xx are NOT retried).
 * **API** — full submit flows over `httpx.MockTransport`, batch handling with per-record errors, `submit_invoice_subsequent` / `close_business_premise` helpers, business-premise batch envelope validation.
 * **Replay** — every official signed example in `specs/examples/` is decoded, rebuilt by the library, and compared structurally + validated against `specs/schemas/FiscalVerificationSchema*.json`.
 * **Real-cert surveillance** — yellow-warns ahead of FURS-published cert expiries and fails red after the date so CI nags the maintainer to refresh.
 * **Live FURS test endpoint** (opt-in: `FURS_LIVE_TEST=1`) — round-trips an `EchoRequest` and a business-premise registration through `blagajne-test.fu.gov.si:9002` in the strongest mode the library supports.
+
+`python -m demos.invoice_demo` is offline. `python -m demos.real_test_cert_demo` registers a premise and sends a sample invoice to the test service. Never set production flags for a dry run: `FURS_PRODUCTION=1` plus `FURS_CONFIRM_PRODUCTION=1`, credentials, tax number and `FURS_INVOICE_NUMBER` authorize a real submission. `FURS_INSECURE=1` is test-only. Values `0` and `false` do not enable these switches.
 
 ## Migrating from 1.x
 
@@ -364,7 +394,7 @@ The suite (180 tests; 178 offline + 2 live, the live ones gated behind `FURS_LIV
 | `from furs_fiscal.exceptions import FURSException` | `from furs_fiscal import FURSResponseError, FURSSchemaError, ...` (granular subclasses)         |
 | `pyOpenSSL`, `pytz` dependencies                 | Dropped — `cryptography`-only, stdlib `zoneinfo`                                                |
 | Python 2/3 support                               | Python 3.10+                                                                                    |
-| Float / int amounts accepted                     | `Decimal`, `int`, or `str` only. Float raises `FURSValidationError`/`ValidationError`.          |
+| Float / int amounts accepted                     | `Decimal`, `int`, or `str` only. Float raises `FURSValidationError`.                           |
 | Naive datetimes accepted                         | All datetimes must be timezone-aware. Auto-converted to `Europe/Ljubljana`.                     |
 | Per-record batch errors silently ignored         | `FURSBatchError` raised; `record_errors` and `successes` dicts on the exception                 |
 

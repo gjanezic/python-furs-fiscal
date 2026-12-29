@@ -1,8 +1,9 @@
-"""ZOI + printable QR/Code-128 payload — no network call.
+"""ZOI + printable QR/PDF417 payload — no network call.
 
 2.0 replacement for the legacy 1.x demo. Loads the bundled demo p12,
-calculates a ZOI, and renders the 60-digit QR / Code-128 / PDF-417
-payload that goes on the printed receipt. This demo is fully offline:
+calculates a ZOI, and prints the 60-digit QR/PDF417 payload. Code 128
+requires splitting it into 2–6 separately prefixed barcodes (spec sec. 11).
+This demo is fully offline:
 no FURS endpoint is contacted.
 
 Run::
@@ -31,13 +32,9 @@ TAX_NUMBER = 10039856
 
 
 def main() -> int:
-    """Calculate a ZOI for the invoice ``11/BP101/B1`` and print the QR payload.
+    """Calculate a ZOI for ``BP101-B1-11`` and print the QR payload.
 
-    The receipt uses the layout ``<InvoiceNumber>/<BusinessPremiseID>/<ElectronicDeviceID>``:
-
-    * ``11`` — sequential invoice number
-    * ``BP101`` — business premise mark
-    * ``B1`` — electronic device mark
+    Receipt layout: ``<BusinessPremiseID>-<ElectronicDeviceID>-<InvoiceNumber>``.
     """
     with FURSClient(
         p12_data=P12_CERT_PATH.read_bytes(),
@@ -54,12 +51,13 @@ def main() -> int:
             electronic_device_id="B1",
             invoice_amount=Decimal("19.15"),
         )
+        print("Invoice: BP101-B1-11")
         print(f"ZOI: {zoi}")
 
         printable = client.prepare_printable(
             tax_number=TAX_NUMBER, zoi=zoi, issued_date=issued
         )
-        print(f"QR/Code128/PDF417 payload (60 digits): {printable}")
+        print(f"QR/PDF417 payload (60 digits): {printable}")
     return 0
 
 
